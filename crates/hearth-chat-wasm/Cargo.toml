@@ -1,0 +1,19 @@
+[package]
+name = "hearth-chat-wasm"
+description = "Hearth Chat's core for the browser (wasm-bindgen; the web client is M1)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+hearth-chat-core = { workspace = true, features = ["js"] }
+wasm-bindgen = "=0.2.106"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+hearth-chat-core = { workspace = true }

@@ -1,0 +1,23 @@
+[package]
+name = "hearth-chat-testclient"
+description = "A command-line Hearth Chat client for tests and CI: hearth-chat-core over the realm's API"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "hearth-chat-testclient"
+path = "src/main.rs"
+
+[dependencies]
+hearth-chat-core = { workspace = true }
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "0.26"
+serde_json = "1"
+base64 = "0.22"

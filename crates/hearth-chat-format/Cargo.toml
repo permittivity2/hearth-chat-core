@@ -1,0 +1,13 @@
+[package]
+name = "hearth-chat-format"
+description = "Hearth Chat's wire format inside the encryption: the CBOR envelope, padding, message ids, credential identities, device lists and safety numbers (no crypto beyond hashing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+ciborium = { workspace = true }
+sha2 = { workspace = true }

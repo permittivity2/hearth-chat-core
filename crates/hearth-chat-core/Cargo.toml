@@ -1,0 +1,23 @@
+[package]
+name = "hearth-chat-core"
+description = "Hearth Chat's shared client core: MLS (RFC 9420) through OpenMLS, devices, key packages, the sans-IO sync engine, identity keys and signed device lists"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# the browser build (hearth-chat-wasm): randomness from the JavaScript host
+js = ["openmls/js"]
+
+[dependencies]
+hearth-chat-format = { workspace = true }
+openmls = { workspace = true }
+openmls_rust_crypto = { workspace = true }
+openmls_basic_credential = { workspace = true }
+openmls_traits = { workspace = true }
+tls_codec = { workspace = true }
+ciborium = { workspace = true }

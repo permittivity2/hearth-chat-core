@@ -1,0 +1,15 @@
+[package]
+name = "hearth-chat-ffi"
+description = "Hearth Chat's core for Kotlin, Swift and Python (UniFFI bindings: M1/M2; in M0 the crate and its surface)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+hearth-chat-core = { workspace = true }

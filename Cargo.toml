@@ -1,0 +1,42 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/hearth-chat-format",
+    "crates/hearth-chat-core",
+    "crates/hearth-chat-ffi",
+    "crates/hearth-chat-wasm",
+    "crates/hearth-chat-testclient",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/permittivity2/hearth-chat-core"
+rust-version = "1.101"
+authors = ["Silver Linings LLC"]
+
+[workspace.dependencies]
+# OpenMLS is pre-1.0 and breaks between minors: pinned to exact versions (plan 3.2)
+openmls = "=0.10.0"
+openmls_rust_crypto = "=0.7.0"
+openmls_basic_credential = "=0.7.0"
+openmls_traits = "=0.7.0"
+tls_codec = "0.5"
+ciborium = "0.2"
+sha2 = "0.11"
+hearth-chat-format = { path = "crates/hearth-chat-format", version = "=0.1.0" }
+hearth-chat-core = { path = "crates/hearth-chat-core", version = "=0.1.0" }
+
+[profile.release]
+# reproducible: one codegen unit, no incremental state, nothing that depends on the build machine
+codegen-units = 1
+lto = true
+opt-level = 3
+debug = false
+strip = "symbols"
+incremental = false
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "s"

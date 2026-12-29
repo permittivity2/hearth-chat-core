@@ -1,0 +1,88 @@
+# hearth-chat-core CI (plan 3.2): format and lints, the tests, the supply chain (cargo deny: licences, advisories, bans,
+# sources; cargo audit; cargo vet against the imported audits), and a double build -- every artefact built on two
+# runners, the sha256 of each compared: a difference fails the run. The toolchain is rust-toolchain.toml's, exactly.
+name: ci
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: format
+        run: cargo fmt --all --check
+      - name: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: tests
+        run: cargo test --locked --workspace
+      - name: the wasm module builds
+        run: cargo build --locked --target wasm32-unknown-unknown -p hearth-chat-wasm --profile release-wasm
+
+  supply-chain:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-audit,cargo-vet
+      - name: cargo deny (licences, advisories, bans, sources)
+        run: cargo deny --locked check
+      - name: cargo audit (RustSec)
+        run: cargo audit
+      - name: cargo vet (every dependency audited or exempted, imports from Mozilla, Google, the Bytecode Alliance, ISRG)
+        run: cargo vet --locked
+
+  build:
+    # the same artefacts twice, on two runners; `compare` checks the hashes are equal
+    strategy:
+      matrix:
+        pass: [a, b]
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "--remap-path-prefix=/home/runner/work/hearth-chat-core/hearth-chat-core=/src --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/home/runner/.rustup=/rustup"
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: build
+        run: |
+          cargo build --locked --release -p hearth-chat-testclient -p hearth-chat-ffi
+          cargo build --locked --target wasm32-unknown-unknown -p hearth-chat-wasm --profile release-wasm
+      - name: hashes
+        run: |
+          mkdir -p out
+          cp target/release/hearth-chat-testclient target/release/libhearth_chat_ffi.so target/wasm32-unknown-unknown/release-wasm/hearth_chat_wasm.wasm out/
+          (cd out && sha256sum hearth-chat-testclient libhearth_chat_ffi.so hearth_chat_wasm.wasm | tee ../SHA256SUMS-${{ matrix.pass }})
+          rustc --version --verbose
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.pass }}
+          path: |
+            SHA256SUMS-${{ matrix.pass }}
+            out/
+          retention-days: 14
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: the two builds are byte for byte the same
+        run: |
+          cat build-a/SHA256SUMS-a
+          cat build-b/SHA256SUMS-b
+          diff build-a/SHA256SUMS-a build-b/SHA256SUMS-b && echo "reproducible: every artefact's sha256 is equal on both runners"

@@ -1,0 +1,6 @@
+# The toolchain every build of the core uses, locally and in CI (plan 3.2: pinned, so two builds compare).
+[toolchain]
+channel = "1.101.0"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

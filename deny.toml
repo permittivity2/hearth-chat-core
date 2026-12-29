@@ -1,0 +1,45 @@
+# cargo deny: what the core may depend on (plan 3.2). Licences: permissive only -- the core ships inside the AGPL Android
+# app, the Apache iOS app (App Store), the AGPL hearthd (the WASM) and hearth-cli's Python module alike. GPL, AGPL and
+# LGPL are refused (libsignal and Wire's core-crypto stay out for that reason). Advisories: any RustSec advisory fails.
+[graph]
+# every target the core ships for: the native ones and the browser
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim", "wasm32-unknown-unknown"]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+
+[licenses]
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+# The one exception, by name: Cryspen's HPKE crates under openmls_rust_crypto are MPL-2.0 (file-level copyleft: changes
+# to those files must be published; it binds nothing else and fits the App Store, Apache and AGPL apps alike). DECIDE
+# for Gardner (the plan's allow-list has no MPL): keep this exception, or move to another crypto provider.
+exceptions = [
+    { name = "hpke-rs", allow = ["MPL-2.0"] },
+    { name = "hpke-rs-crypto", allow = ["MPL-2.0"] },
+    { name = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
