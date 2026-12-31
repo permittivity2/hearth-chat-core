@@ -79,6 +79,11 @@ Before using a key package a client MUST check, and refuse the entry otherwise:
    - An account (other than the client's own) left with **no listed device** in the claim makes the change fail with
      "<address> has no current chat device ... (they must set chat up again)".
 
+**Lifetime (0.1.2):** a key package carries an MLS lifetime; the reference core gives the ones it makes **six months**
+(`DEFAULT_KEY_PACKAGE_LIFETIME_SECS`; OpenMLS's own default of three months left a terminal unused for a season
+unreachable), `key_packages_with_lifetime` lets a client choose, and a client SHOULD refill (or replace) its key
+packages at every start and sync. Other clients refuse an expired one (rule 2).
+
 `chat-keypackages-claim` also answers `refused` (revision M1): addresses whose chat settings do not let the caller
 start a conversation (`docs/relay-contract-m1.md`).
 
@@ -133,6 +138,13 @@ The server's idempotency key `client_id` (sent beside the ciphertext to `chat-se
 bytes as base64url in the reference client), so nothing the server sees links to an id the members see. The same
 `client_id` from the same device again answers the first post's number and stores nothing.
 
+**Saved before it is posted (0.1.2).** Encrypting moves the sender's ratchet; a client MUST make the moved state durable
+**before** it posts the ciphertext, together with the exact post (body and `client_id`), and after a crash post the
+SAME bytes again before anything else (the relay answers the first post's number, so nothing is stored twice). A
+client that saved only after posting reused the ratchet generation after a crash in between: the next message was lost
+for every member (the AEAD nonce stayed distinct by MLS's reuse guard, so nothing leaked). The same holds for a pending
+commit and a new conversation. The terminal client keeps these posts in an `outbox` namespace of its store.
+
 ## 7. Commits and the membership claim
 
 A device changes a conversation with a commit (add devices, remove devices, refresh its own keys). With the commit it
@@ -144,6 +156,10 @@ posts, in clear for the server, `added_devices` and `removed_devices` (device id
 - **Every receiving client MUST compare the server's `added_devices` / `removed_devices` of a commit with the adds and
   removes inside the commit itself**, and MUST refuse (not merge) a commit where they differ, and show the conversation
   as tampered with. A lying server can delay or drop; it cannot add a member unnoticed.
+- **The item's `kind` is checked against its bytes (0.1.2).** The server labels each item (`app`, `proposal`, `commit`);
+  a client MUST refuse, not merge, an item whose MLS content is not what the label says: a commit delivered as `app` or
+  `proposal` would otherwise skip the claim check above (0.1.1 merged it), an application message or a proposal under
+  `commit` likewise. The reference core answers `ServerLied`.
 - The claim is **read from the commit itself** by the committer (the adds and removes of its staged commit, proposals
   it covers included), so an honest client's claim always matches what members check.
 - A device never removes itself by commit. **Leaving (revision M1)** is by proposal: the leaving device posts MLS Remove
@@ -153,12 +169,18 @@ posts, in clear for the server, `added_devices` and `removed_devices` (device id
   old epoch with 409) and the leaver proposes again. Only removals are proposed in format v1: a proposal of another
   kind is ignored, not kept.
 - A removed device receives the commit that removed it (so it learns it), and nothing after it.
-- **Added back (revision M1, 2026-12-31):** a device that was removed from (or left) a conversation keeps its old
-  state until it forgets it. A later Welcome into the **same group id** replaces that state when the Welcome's epoch is
-  later than the device's state -- also when that state still looks **active**: a device removed and added back while
-  it was away receives only the new Welcome, never the removal. A Welcome whose epoch is not later is a replay and is
-  refused. Only a Welcome that opens with one of this device's own key packages (HPKE) and whose group info verifies
-  can replace anything; a relay cannot make one, and a damaged one changes nothing (below).
+- **Added back (revision M1, 2026-12-31; 0.1.2):** a device that was removed from (or left) a conversation keeps its
+  old state until it forgets it. A later Welcome into the **same group id** replaces that state when the Welcome's
+  epoch is later than the device's state and that state is **inactive** (the device saw its removal, or left): at once,
+  and the `joined` event says `replaced` (with the old epoch and members). When the state still looks **active** -- a
+  device removed and added back while it was away receives only the new Welcome, never the removal -- the client
+  cannot tell that from a **fork**: any member can build a group of its own under the same group id, raise its epoch
+  and welcome another member into it. So since 0.1.2 such a Welcome **replaces nothing**: it is kept aside (saved with
+  the device), the event says `replaced.needs_confirmation`, the live state keeps reading the conversation, and the
+  person chooses (`confirm_replace` / `decline_replace`; the apps show "<inviter> offers another copy of this
+  conversation, with ...; yours is with ..."). A Welcome whose epoch is not later is a replay and is refused. Only a
+  Welcome that opens with one of this device's own key packages (HPKE) and whose group info verifies can do anything;
+  a relay cannot make one, and a damaged one changes nothing (below).
 - **A failed join changes nothing:** OpenMLS deletes the key package it used before a join can still fail (a refused
   Welcome, a replaced state, too many people). The reference core puts the device's storage back as it was on any
   failed join, so the key package stays usable and a correct Welcome (for example the same one, after the removal it
@@ -166,6 +188,9 @@ posts, in clear for the server, `added_devices` and `removed_devices` (device id
 - **Size (revision M1):** a conversation holds at most **50 accounts** (every device of each is a member). A client
   MUST NOT make a conversation or a commit that exceeds it, and MUST refuse (not merge) another member's commit that
   does.
+- **Sizes a client takes (0.1.2):** one item's body at most **1 MiB** (the relay's own bucket), one `chat-changes` page's
+  bodies at most **4 MiB** together; bigger is refused before anything is decrypted, so a hostile relay cannot make a
+  client allocate without bound.
 
 ### 7.1 Message requests (revision M1)
 
@@ -208,6 +233,14 @@ Per account: the identity key, the newest verified list (its signed bytes), whet
 number for that key, and whether the key changed since the device first met the account. The first list seen is
 trusted on first use.
 
+**What trust on first use leaves open (fable-1 F7, not fixed in format v1).** The identity key does not change when a
+device is revoked, so the safety number stays the same, and a relay that kept an old signed list (version 1, still
+naming a stolen phone) can hand it, with that phone's leftover key packages, to someone who meets the person for the
+FIRST time after the revocation. Everyone who already knows a newer list refuses it (stale), and a member who knows it
+flags the phone as stale; so this concerns a new one-to-one conversation with a new contact. Revoking a device
+protects the existing conversations; new contacts rely on the relay to serve the newest list until they verify the
+person. A later revision puts the list version into what people verify (the QR) and/or a transparency log.
+
 ### 8.3 Freshness: stale, forked, forged, changed (revision M1)
 
 A reader that knows a list for the account MUST refuse a new one that:
@@ -228,6 +261,13 @@ someone. A member whose account's list is unknown, or does not name it, or names
 client fetch that account's list again (its copy may be older than the account's newest); what is still unlisted
 after the fetch is a ghost device: the client warns and removes it by commit.
 
+**Removing stale members needs a fresh list (0.1.2).** "Stale" is judged by THIS device's copy of the account's list,
+which a relay can keep old -- withhold the version that approved someone's new phone -- and so make an honest member
+remove a legitimate device. `Device::remove_stale` therefore commits only when every stale member's account list was
+fetched again (`chat-identity`, `TrustStore::update`) **in this run, within two minutes** (`LIST_FRESH_MS`); otherwise
+it answers `RefetchRequired` naming the addresses. It is a person's action (a button, the list version shown), never
+done on a timer.
+
 ### 8.5 Setting chat up again (revision M1, 2026-12-31)
 
 A person who sets chat up again on an account -- a reinstall, chat forgotten on a phone, a cleared browser -- with no
@@ -237,7 +277,9 @@ new device, right after setting up:
 1. registers (`chat-device-add`), makes its identity and publishes it (`chat-identity-set`);
 2. asks the relay for the account's devices (`chat-devices`);
 3. passes their ids to `Device::stale_own_devices` (WASM `stale_own_devices(devices_json)`, mobile
-   `staleOwnDevices`): the ones not on the new list, never itself. The WASM and mobile calls take the relay's answer
+   `staleOwnDevices`): the ones not on the new list, never itself. Since 0.1.2 only the device that holds the identity
+   key answers, and only with the account's own list known: with no list it is an error (`NoList`) -- 0.1.1 named every
+   other device then, so a relay answering 404 for the own `chat-identity` could have made a client remove them all. The WASM and mobile calls take the relay's answer
    as it comes (`{"devices": [...]}`; `{"items": [...]}` or a plain list of ids too) and leave out devices revoked
    already (`revoked_at` set) -- core 0.1.1;
 4. removes each (`chat-device-remove`, DELETE `/chat/devices/{id}`).
@@ -327,24 +369,40 @@ caches -- is encrypted **by the app itself**, in addition to whatever the device
   `wrap = HKDF-SHA-256(salt = salt16, ikm = s || d, info = "hearth-chat-store v1 wrap")`;
   the header keeps `XChaCha20-Poly1305(wrap, nonce24, data key, aad = "hearth-chat-store v1 data key " || kind)`.
 - **Argon2id parameters**: default m = 65536 KiB, t = 3, p = 1; minimum (refused below, on creation and on opening)
-  m = 19456 KiB, t = 2, p = 1; maximum m = 1 GiB, t = 16, p = 8. Kept in the header, so a store keeps working when the
-  defaults move.
+  m = 19456 KiB, t = 2, p = 1; maximum m = **256 MiB** (0.1.2; 0.1.1 took 1 GiB: a header that asks for more is refused
+  at open as tampered with, so it cannot make a phone allocate a gigabyte), t = 16, p = 8. Kept in the header, so a
+  store keeps working when the defaults move.
+- **Counter key (store v2, 0.1.2)**: `ck = DeviceSecret(SHA-256("hearth-chat-store v2 counters"))` -- one per device, the
+  same for every store; keys the counters' MAC (12.3). A platform whose device secret answers only asynchronously
+  asks it once at start (`counter_challenge`, `set_counter_key`).
 
 ### 12.2 Records
 
 A value under namespace `ns` and key `k` is stored under the name
 `r/` + hex(first 8 bytes of HMAC(name key, "ns" || ns)) + `/` + hex(first 16 bytes of HMAC(name key, "key" ||
 u64be(len ns) || ns || k)), as `nonce24 || XChaCha20-Poly1305(value key, nonce24, CBOR {"k": k, "v": value},
-aad = the name)`. Names reveal neither the namespace nor the key; the AAD keeps a record from being moved under
+aad = the name)`. (0.1.2 writes the same canonical CBOR by hand, through zeroed buffers only.) Names reveal neither the namespace nor the key; the AAD keeps a record from being moved under
 another name. The search index is records of namespace `fts` (a word -> its documents), as encrypted as the rest.
 
 ### 12.3 The header
 
-The record `header`, CBOR, not encrypted (it holds no secret in clear): `v` (1), `kind` (pin | passphrase | animals:
-which entry screen to show), `m`, `t`, `p`, `salt`, `wrapped`, `window` (every-open | daily | weekly), `wipe` (0 = off,
-else at least 5), `failed`, `last_failed` (ms), `mac`, and an optional `session`. `mac` = HMAC(MAC key, canonical CBOR
-of v, kind, m, t, p, salt, wrapped, window, wipe), checked after every unlock: settings changed outside the store are
-refused.
+The record `header`, CBOR, not encrypted (it holds no secret in clear): `v` (**2** since 0.1.2; 1 before), `kind` (pin |
+passphrase | animals: which entry screen to show), `m`, `t`, `p`, `salt`, `wrapped`, `window` (every-open | daily |
+weekly), `wipe` (0 = off, else at least 5), `failed`, `last_failed` (ms), `mac`, an optional `session`, and in v2:
+`not_before` (ms, wall clock), `last_seen` (ms: the latest wall-clock time the store was written at), optionally
+`nb_boot` + `nb_mono` (the "not before" on the monotonic clock of that boot), `cmac`, `gen` (the generation) and `rdig`
+(the record-set digest).
+
+- `mac` = HMAC(MAC key, canonical CBOR of v, kind, m, t, p, salt, wrapped, window, wipe and, in v2, `gen` and `rdig`),
+  checked after every unlock: settings changed outside the store are refused. `rdig` = SHA-256 of `u64be(count)` then,
+  per record in name order, `u64be(len name) || name || u64be(len value) || value`; `gen` grows by one at every write of
+  changed records. So a record rolled back, removed or put back (a thief's edit, a restored backup) is seen at the next
+  unlock as "tampered with" (fable-1 F10).
+- `cmac` (v2) = HMAC(counter key, canonical CBOR of v (2), salt, failed, last_failed, not_before, last_seen, window,
+  wipe [, nb_boot, nb_mono]), checked BEFORE any attempt: counters, delays and the wipe edited by someone who does not
+  hold the device secret are detected (12.4).
+- A **v1 header** (0.1.0 / 0.1.1) opens: its counters stand as they are until the first correct unlock, which upgrades
+  the store to v2 (generation 1, the digest of the records as they are, the counters' MAC). v2 is not for 0.1.1 code.
 
 ### 12.4 The lock
 
@@ -353,11 +411,25 @@ refused.
 - **Wrong passcodes** count in the header (`failed`, `last_failed`). The first four are free; then each next attempt
   waits 30 s, 1 min, 5 min, 15 min, 1 h, then 3 h; an attempt during the wait is refused without trying. The right
   passcode resets the count. **Wipe after N** (off by default, N >= 5) erases every record and the header at the Nth.
+- **The delay's clock (0.1.2).** The wait runs from `max(now, last_seen)` (`not_before`), so a clock set BACK before a
+  wrong attempt does not shorten it; where the platform gives a monotonic clock (`Context::mono_ms`: Linux/Android
+  `CLOCK_BOOTTIME`, Apple `CLOCK_MONOTONIC`; the browser has none) the wait is measured on it, so a clock moved FORWARD
+  does not end it either. After a restart a delay that the wall clock says is over is armed again in full on the new
+  boot's monotonic clock (once).
+- **Counters edited outside the store (0.1.2):** a `cmac` that does not verify means the file was written by someone
+  without the device secret: the store answers "tampered with", arms the longest delay (3 h) and, with the wipe on,
+  leaves one attempt before it. It never erases by itself.
 - **The unlock window** (every open | once a day | once a week): after an unlock with a window other than every open,
   the header keeps `session` = {`boot`, `at`, `until` = at + 24 h or 7 days, `salt`, `wrapped`}, where `wrapped` is the
   data key under `HKDF-SHA-256(salt, DeviceSecret(SHA-256("hearth-chat-store v1 session" || salt || u64be(len boot) ||
-  boot)), "hearth-chat-store v1 session " || boot)` with aad `"hearth-chat-store v1 session" || u64be(len boot) || boot
-  || u64be(at) || u64be(until)`. A **resume** without the passcode is allowed only when the platform's current boot
+  boot)) || S, "hearth-chat-store v2 session " || boot)` with aad `"hearth-chat-store v1 session" || u64be(len boot) ||
+  boot || u64be(at) || u64be(until)`. **`S` (0.1.2) is a random 32-byte session secret that is in no file**: the
+  platform keeps it in a volatile, per-boot place (`SessionKeyStore`, named `hearth-chat-store/<hex salt>`):
+  hearth-chat the Linux kernel's user keyring with the window as its timeout, the phone apps a per-boot
+  Keystore/Keychain item they supply, the browser's page its `sessionStorage`, by default the process's memory. 0.1.1
+  derived the key from the device secret and the boot id alone, and wrote the boot id into the header: a copy of the
+  store file plus the device secret opened without the passcode anywhere within the window (fable-1 F1). A v1
+  `session` is dropped at the upgrade. A **resume** without the passcode is allowed only when the platform's current boot
   session id equals `boot` and the time is within [at - 1 min, until]; otherwise the session is deleted and the passcode is
   required. **The first open after a restart of the device always asks for the passcode** (the boot id is inside the
   key derivation, not only compared). The platform's boot session id: Linux `/proc/sys/kernel/random/boot_id`, Android
@@ -368,6 +440,25 @@ refused.
   two WebCrypto signatures (`begin_change_passcode`, `continue_change_passcode`, `finish_change_passcode`).
 - **Lock hard** = lock and delete the cached unlock: the next open, a reload in the same boot session included, needs
   the passcode. A change of the window (`set_policy`) also drops the cached unlock.
+- **Rollback floor (optional, 0.1.2):** a platform that can keep a number in its secure store keeps the highest `gen` it
+  wrote (`DeviceSecret::floor` / `set_floor`; mobile `RollbackFloor`); a whole store file older than that is refused.
+  Without a floor (hearth-chat, the browser) a consistent older copy of the WHOLE file is not detected.
+
+**What the lock protects, and what it does not (0.1.2: the honest version).**
+- A copy of the store **without** the device secret is useless, however weak the passcode.
+- Whoever holds **both** the store and the device secret -- on hearth-chat the two files of one directory (any backup
+  of the home directory), in the browser any script of the origin, on a phone root or a forensic tool that can call the
+  app's Keystore/Keychain key -- is stopped **only by the passcode**, guessed **offline at Argon2id speed** with none of
+  the delays: a 6-digit PIN is 10^6 guesses, hours. Use a **passphrase** on hearth-chat and in the browser; on a phone,
+  bind the unlock path to the person's presence (a Keystore key with `setUserAuthenticationRequired`, a Secure Enclave
+  key with user presence) through the two-step calls.
+- The **cached unlock** is a convenience against a casual user of the same device inside the window, not against
+  someone holding the store and the device secret on a running device (root reads the kernel keyring / the per-boot
+  item too), nor a forensic tool.
+- The **failed-attempt counters, the delays and the wipe** are guards against guessing through the app's own screen.
+  Someone who holds the device secret can rewrite them (and guesses offline anyway); someone who can move the clock
+  forward ends a delay where there is no monotonic clock (the browser).
+- A memory dump of a running, unlocked process is out of scope.
 
 ### 12.5 Passcodes
 
@@ -379,7 +470,18 @@ grasshopper, scorpion, raccoon, marmot, turkey, black-bear, camel-spider, octopu
 renamed: a passcode made from them is a key. 7 picks are 24!/17! = 1,744,364,160 orders (30.7 bits), 10 picks
 7,117,005,772,800 (42.7 bits).
 
-## 13. Compatibility of revision M1 with M0
+## 13. Compatibility of 0.1.2 with 0.1.1
+
+- **Store v2:** a 0.1.1 store opens and is upgraded at its first unlock (12.3); its cached unlock is dropped (one
+  passcode entry after the update). A v2 store does not open in 0.1.1.
+- **Wire and MLS:** unchanged. A 0.1.2 client refuses items whose `kind` does not match their bytes (7); an honest
+  relay never sends one.
+- **API (reference core):** `Event::Joined` gains `replaced`; `Device::welcome`, `confirm_replace`, `decline_replace`,
+  `pending_replacement(s)`; `remove_stale(gid, now_ms)`; `stale_own_devices` answers a `Result`; `CoreError` gains
+  `RefetchRequired` and `ReplaceNeedsConfirmation`; the store's `Context` gains `mono_ms`, `finish_create` takes the
+  counter key, `get`/`list` answer zeroed buffers; `SessionKeyStore`, `DeviceSecret::floor`/`set_floor`, `Clock`.
+
+## 14. Compatibility of revision M1 with M0
 
 Revision M1 only adds; nothing an M0 client wrote changes meaning:
 - `group-meta` is a type an M0 reader does not know: by the unknown-type rule it shows "update the app to see this";

@@ -303,8 +303,16 @@ fn welcomes(o: &Outgoing) -> Value {
 
 fn print_event(st: &mut State, e: &Event) -> Res<()> {
     match e {
-        Event::Joined { group_id, epoch, members, inviter, request, .. } => {
+        Event::Joined { group_id, epoch, members, inviter, request, replaced, .. } => {
             let g = gid_text(group_id);
+            if let Some(r) = replaced {
+                if r.needs_confirmation {
+                    // 0.1.2: a Welcome over this device's live state is kept aside, never applied silently
+                    println!("replace-pending {g} epoch={epoch} previous_epoch={} members={}", r.previous_epoch, ids(members));
+                    return Ok(());
+                }
+                println!("replaced {g} previous_epoch={}", r.previous_epoch);
+            }
             println!("joined {g} epoch={epoch} members={}", ids(members));
             if *request {
                 println!(

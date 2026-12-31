@@ -30,8 +30,9 @@ Kept per realm and account in
 every record encrypted (MLS state, identity key, the device lists it trusts, messages, the cursor); mode 0600
 .TP
 .I device.secret
-32 random bytes mixed into the store's key; mode 0600. A copy of the store without this file, or without the
-passcode, opens nothing.
+32 random bytes mixed into the store's key; mode 0600. A copy of the store without this file opens nothing. A copy
+of the whole directory (a backup of the home directory) is stopped by the passcode alone, and the passcode can then
+be guessed offline without any delay: a 6-digit PIN in hours. \fBUse a passphrase on a terminal.\fR
 .TP
 .I lock
 the advisory lock one hearth-chat at a time holds while it changes the store.
@@ -48,9 +49,14 @@ The passcode is asked at the terminal (\fI/dev/tty\fR, echo off), or read from a
 \fBpassphrase:\fITEXT\fR or \fBanimals:\fINAME,NAME,...\fR. Never on the command line.
 .PP
 \fBlock\-settings \-\-window every\-open|daily|weekly\fR: how long an unlock lasts. Within the window and the same
-boot, the store opens without the passcode. \fBAfter a restart of the computer the passcode is always needed\fR: the
+boot, the store opens without the passcode: the cached unlock needs a session secret kept in the kernel's user
+keyring (\fBkeyctl show @u\fR shows a \fIhearth-chat:\fR key with the window as its timeout), never in a file, so a
+copy of the directory does not open within the window. It is a convenience against a casual user of this account,
+not a protection against root or another process of the same user on the running machine. \fBAfter a restart of the computer the passcode is always needed\fR: the
 cached unlock is bound to the kernel's boot id. \fBlock\fR ends it at once (and a running \fBserve\fR locks itself).
-Wrong passcodes: from the fifth, each next attempt waits longer (30 s up to 3 h); \fB\-\-wipe\-after\fR \fIN\fR (off
+Wrong passcodes: from the fifth, each next attempt waits longer (30 s up to 3 h, measured on the time since boot, so
+moving the clock forward does not end a wait); the counters are under a MAC keyed by the device secret (an edit of
+the file without it is seen as tampering and arms a 3-hour wait); \fB\-\-wipe\-after\fR \fIN\fR (off
 by default, at least 5) erases the store after N in a row. A forgotten passcode loses the messages on this device:
 the server cannot recover them and there is no recovery key yet.
 .SH THE TOKEN
@@ -94,6 +100,14 @@ person's signed device list names; a device left over from before its owner set 
 old device), and \fBremove\-stale\fR takes every such device out of the conversation. Starting or adding to a
 conversation leaves such devices out and says so (\fI<address> has an old device that was left out\fR); a person
 with no current device at all is refused (\fI<address> has not set chat up again on any current device\fR).
+\fBremove\-stale\fR fetches each such person's signed device list again first and shows its version (a relay that
+kept a newer list back must not make this device remove a phone the person approved).
+.TP
+\fBreplace\fR \fIC\fR [\fB\-\-confirm\fR|\fB\-\-decline\fR]
+A Welcome into another copy of a conversation this device is still in (a \fBreplace-pending\fR line): legitimate
+when this device was removed and added back while it was away, a member's fork of the conversation otherwise.
+Nothing changes until \fB\-\-confirm\fR (switch to the offered copy) or \fB\-\-decline\fR (keep this device's own);
+without either it shows the offer.
 .TP
 \fBverify\fR \fIADDRESS\fR [\fB\-\-mark\fR] [\fB\-\-accept\-new\-identity\fR]
 The 60-digit safety number with a person and its QR payload (\fBhcsn1:\fR and the digits). Compare it with theirs;

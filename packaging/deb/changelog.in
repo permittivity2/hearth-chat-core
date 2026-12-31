@@ -1,6 +1,17 @@
 hearth-chat (@VERSION@) unstable; urgency=medium
 
   * The terminal client of Hearth Chat, from hearth-chat-core's release build.
+  * 0.1.2 (after an external review, fable-1): every post that moves the
+    MLS state is saved with an outbox entry BEFORE it is posted, and a run
+    killed in between posts the same bytes again; the daily/weekly unlock's
+    session secret lives in the kernel's user keyring, never in a file; the
+    store is format v2 (counters, delays and the wipe under a MAC keyed by
+    the device secret, delays on the boot clock, records bound to a
+    generation; a 0.1.1 store is upgraded at its first unlock); a commit the
+    relay labels as an app message is refused; a Welcome over a live
+    conversation waits for `replace C --confirm|--decline`; remove-stale
+    fetches the lists again first. Use a passphrase on a terminal: the store
+    and device.secret sit in one directory.
   * 0.1.1: an account set up again on a new device -- its old devices are
     skipped when a conversation starts (named, not fatal), `setup` retires
     this account's stale devices, the member view and remove-stale.

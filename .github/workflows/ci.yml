@@ -1,6 +1,7 @@
 # hearth-chat-core CI (plan 3.2): format and lints, the tests, the supply chain (cargo deny: licences, advisories, bans,
 # sources; cargo audit; cargo vet against the imported audits), and a double build -- every artefact built on two
 # runners, the sha256 of each compared: a difference fails the run. The toolchain is rust-toolchain.toml's, exactly.
+# Every action is pinned by its commit SHA (the tag beside it is a comment: a tag can be moved; fable-1 F12, 0.1.2).
 name: ci
 on:
   push:
@@ -18,7 +19,7 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: format
@@ -35,13 +36,13 @@ jobs:
     # non-extractable device keys, the encrypted store) and hearth-chat-testclient against the relay stub over HTTP
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
         with:
           tool: wasm-bindgen@0.2.106
       - name: build the wasm module and the test client
@@ -74,10 +75,10 @@ jobs:
   supply-chain:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
         with:
           tool: cargo-deny,cargo-audit,cargo-vet
       - name: cargo deny (licences, advisories, bans, sources)
@@ -96,10 +97,10 @@ jobs:
     env:
       RUSTFLAGS: "--remap-path-prefix=/home/runner/work/hearth-chat-core/hearth-chat-core=/src --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/home/runner/.rustup=/rustup"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2
         with:
           tool: wasm-bindgen@0.2.106
       - name: build
@@ -114,7 +115,7 @@ jobs:
           cp target/wasm-pkg/web/hearth_chat_wasm_bg.wasm target/wasm-pkg/web/hearth_chat_wasm.js out/
           (cd out && sha256sum hearth-chat-testclient hearth-chat libhearth_chat_ffi.so hearth_chat_wasm.wasm hearth_chat_wasm_bg.wasm hearth_chat_wasm.js | tee ../SHA256SUMS-${{ matrix.pass }})
           rustc --version --verbose
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: build-${{ matrix.pass }}
           path: |
@@ -126,7 +127,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: the two builds are byte for byte the same
         run: |
           cat build-a/SHA256SUMS-a
@@ -144,7 +145,7 @@ jobs:
     env:
       RUSTFLAGS: "--remap-path-prefix=/home/runner/work/hearth-chat-core/hearth-chat-core=/src --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/home/runner/.rustup=/rustup"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
       - name: tools
@@ -155,7 +156,7 @@ jobs:
           packaging/deb/build-deb.sh target/release/hearth-chat out-deb
           lintian --fail-on error,warning out-deb/hearth-chat_*_amd64.deb
           (cd out-deb && sha256sum hearth-chat_*_amd64.deb | tee SHA256SUMS)
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: hearth-chat-deb
           path: out-deb/
@@ -173,10 +174,10 @@ jobs:
     # the Kotlin bindings over the host library on the JVM, the full scenario through the relay stub
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: kotlinc and JNA (pinned sha256)
@@ -194,7 +195,7 @@ jobs:
         pass: [a, b]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: the pinned toolchain and the Android targets
         run: |
           rustup show active-toolchain || rustup toolchain install
@@ -212,7 +213,7 @@ jobs:
           tools/build-android.sh dist-android
           cp dist-android/SHA256SUMS SHA256SUMS-android-${{ matrix.pass }}
           cat dist-android/SIZES | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-${{ matrix.pass }}
           path: |
@@ -224,7 +225,7 @@ jobs:
     needs: android
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: the two Android builds are byte for byte the same
         run: |
           cat android-a/SHA256SUMS-android-a
@@ -234,14 +235,14 @@ jobs:
     # the XCFramework and the Swift package on a macOS runner, and the Swift scenario on an iOS simulator
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Xcode, the pinned toolchain and the iOS targets
         run: |
           sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
           xcodebuild -version
           rustup show active-toolchain || rustup toolchain install
           rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: build, then the scenario on the simulator
@@ -249,7 +250,7 @@ jobs:
           tests/swift/run-simulator.sh "$PWD/dist-ios"
           cat dist-ios/SIZES dist-ios/SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
           echo "swiftpm checksum: $(cat dist-ios/CHECKSUM)" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ios
           path: |
@@ -269,7 +270,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
       - name: attach
         env:
           GH_TOKEN: ${{ github.token }}

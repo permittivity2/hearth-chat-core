@@ -45,6 +45,26 @@ bodyJson)`; `ingest(pageJson)` -> `IngestResult(events, errors, listsNeeded, cur
 `checkGroup`, `conversations` -> `[Conversation]`, `requests`, `accept`, `forget`; trust `setVerified`,
 `isVerified`, `trustInfo` -> `TrustInfo`, `safetyNumber`.
 
+**0.1.2 (after the fable-1 review), additive except one shape:** `ChatStore.setSessionKeys(SessionKeys)`,
+`setRollbackFloor(RollbackFloor)`, `counterChallenge()` / `setCounterKey(mixed)`, `LockStatus.countersVerified` and
+`.generation`; `ChatClient.pendingReplacements()` -> `[PendingReplacementInfo]`, `confirmReplace(groupId)` ->
+`ChatEvent`, `declineReplace(groupId)`; `ChatEvent.Joined.replaced: ReplacedState?` (`previousEpoch`,
+`previousMembers`, `needsConfirmation`) -- **Swift: a positional pattern on `.joined` needs a seventh element**
+(`case let .joined(g, _, _, _, _, _, replaced)`); Kotlin's `is ChatEvent.Joined` code is unchanged. Behaviour:
+`removeStale` throws `Core` ("fetch the signed device list of ... again first") unless each stale member's account list
+was taken in by `trustIdentity` within the last two minutes -- fetch them, then call it, from a button, never a timer;
+`staleOwnDevices` throws without this account's own list (and on a device without the identity key); `ingest` refuses
+a page whose bodies exceed 4 MiB; a daily/weekly window lasts only as long as the app's process unless the app gives
+`setSessionKeys` (below); the store file is format v2 (a 0.1.1 store is upgraded at its first unlock, asking the
+passcode once).
+
+**What the app must do with `Joined.replaced`:** `needsConfirmation == false`: this device had left or been removed and
+is back (show "added back"). `needsConfirmation == true`: NOTHING changed yet -- a device removed and re-added while
+away looks exactly like another member's **fork** of the conversation. Show "<inviter> offers another copy of this
+conversation, with <members>; yours is with <previousMembers>" with two buttons: `confirmReplace` (switch; save the
+client after) or `declineReplace` (keep yours). Until then the conversation keeps working on the device's own copy;
+`pendingReplacements()` lists what waits (it survives a restart: it is saved with the client).
+
 `ChatEvent`: `Joined`, `Message` (id, ts, kind text|reply|reaction|edit|delete|group-meta|unknown, text, to, emoji,
 name, sender), `Commit` (added, removed, removedMe, problems), `Proposal`, `Ignored`. Errors: `ChatException` (Kotlin)
 / `ChatError` (Swift): `Invalid`, `Core`, `IdentityChanged`, `UnknownConversation`, `Locked`, `WrongPasscode(failed,
@@ -126,7 +146,9 @@ Until that is done (or if it fails), other clients **skip** those devices instea
 up again. A device the list names with another key is still refused (an attack). In existing conversations
 `Conversation.members` is the member view (stale and untrusted devices left out), `Conversation.allMembers` every MLS
 member, `Conversation.staleDevices` the stale ones; `staleMembers(groupId)` and `removeStale(groupId)` (a
-`chat-commit` body, or null) take them out. The sequence is also docs/format-v1.md section 8.5.
+`chat-commit` body, or null) take them out -- since 0.1.2 only after `trustIdentity` took in each stale member's
+account list within the last two minutes (a relay must not make the device remove someone's newly approved phone by
+withholding the list that approved it): fetch, then remove, from a button that shows the list version. The sequence is also docs/format-v1.md section 8.5.
 
 ## Threading
 
@@ -199,6 +221,29 @@ final class EnclaveSecret: DeviceSecret, @unchecked Sendable {
 }
 ```
 The store file goes in Application Support with `isExcludedFromBackup` and `FileProtectionType.complete`.
+
+## The lock: what it protects, and what the apps must add (0.1.2)
+
+Said plainly (docs/format-v1.md 12.4): a copy of the store **without** the device secret is useless; whoever can call
+the app's Keystore/Keychain key **and** read the file (root, a forensic tool on an unlocked phone) is stopped by the
+passcode alone, guessed offline at Argon2id speed -- a 6-digit PIN in hours. The wrong-passcode counters, delays and
+the wipe guard the app's own screen only; since 0.1.2 they are under a MAC keyed by the device secret (an edit by
+someone without the key is detected and arms a 3-hour delay) and the delays run on the monotonic clock
+(`CLOCK_BOOTTIME` / `CLOCK_MONOTONIC`, read by the library itself), so a clock moved forward does not end one.
+
+What the apps should do:
+- **Presence for the unlock path (recommended):** a second Keystore key with `setUserAuthenticationRequired(true)` /
+  a Secure Enclave key with `.userPresence`, used through the two-step calls (`beginUnlock` -> biometric prompt ->
+  `mix` -> `finishUnlock`). The counter challenge is asked without a prompt: give the store a `DeviceSecret` that
+  answers it, or call `setCounterKey(mix(counterChallenge()))` once after `open` if every `mix` needs the person.
+- **`SessionKeys`** for the daily/weekly window: `put(name, secret, ttlMs)`, `get(name)`, `remove(name)` -- keep the
+  32 bytes in a per-boot place outside the store file: Android an entry encrypted under a Keystore key with
+  `setUnlockedDeviceRequired(true)`, stored with the current boot id and answered only while it matches and within
+  `ttlMs`; iOS a Keychain item `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` holding the boot session id beside the
+  secret. Without it the window lasts as long as the app's process (the safe default).
+- **`RollbackFloor`** (optional): `floor()` / `setFloor(generation)` kept in the Keychain / a Keystore-encrypted
+  preference; a store file older than the floor (a restored backup) is refused as tampered with (`Storage`).
+- Prefer a **passphrase** or the animal grid to a 6-digit PIN where the person accepts it.
 
 ## The BootIdProvider contract
 
