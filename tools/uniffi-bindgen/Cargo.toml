@@ -1,0 +1,19 @@
+# The binding generator, a build tool only: its own workspace and Cargo.lock, so its many dependencies (clap,
+# cargo_metadata, the template engine) never enter the library's graph that cargo deny/audit/vet gate. It must be the
+# same UniFFI version as crates/hearth-chat-ffi (exactly).
+#   cargo build --locked --release --manifest-path tools/uniffi-bindgen/Cargo.toml --target-dir target/tools
+[package]
+name = "uniffi-bindgen"
+version = "0.33.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "main.rs"
+
+[dependencies]
+uniffi = { version = "=0.33.0", features = ["cli"] }
+
+[workspace]

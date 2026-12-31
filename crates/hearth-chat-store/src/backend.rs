@@ -141,6 +141,13 @@ impl Backend for FileBackend {
         let tmp = self.path.with_extension("tmp");
         write_private(&tmp, &bytes).map_err(|e| StoreError::Backend(format!("{}: {e}", tmp.display())))?;
         std::fs::rename(&tmp, &self.path).map_err(|e| StoreError::Backend(format!("{}: {e}", self.path.display())))?;
+        // the rename itself made durable too (a phone that loses power right after keeps the new file)
+        #[cfg(unix)]
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
         self.dirty = false;
         Ok(())
     }

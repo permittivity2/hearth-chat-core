@@ -1,0 +1,10 @@
+# What tools/uniffi-bindgen generates from the library (docs/mobile-bindings.md).
+[bindings.kotlin]
+package_name = "com.silverliningsllc.hearth.chat.core"
+cdylib_name = "hearth_chat_ffi"
+
+[bindings.swift]
+module_name = "HearthChat"
+ffi_module_name = "HearthChatFFI"
+ffi_module_filename = "HearthChatFFI"
+generate_module_map = true

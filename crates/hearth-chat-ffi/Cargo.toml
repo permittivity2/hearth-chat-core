@@ -1,6 +1,6 @@
 [package]
 name = "hearth-chat-ffi"
-description = "Hearth Chat's core for Kotlin, Swift and Python (UniFFI bindings: M1/M2; in M0 the crate and its surface)"
+description = "Hearth Chat's core and encrypted store for the phone apps (UniFFI: Kotlin for the Android .aar, Swift for the iOS XCFramework)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,8 +9,16 @@ rust-version.workspace = true
 authors.workspace = true
 
 [lib]
+# cdylib: the .so in the Android .aar and the host library the Kotlin JVM test loads; staticlib: the XCFramework
 crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 hearth-chat-core = { workspace = true }
 hearth-chat-store = { workspace = true }
+serde_json = "1"
+base64 = "0.22"
+zeroize = "1.8"
+# UniFFI, proc-macro style (no UDL), pinned exactly: the generated Kotlin/Swift and the scaffolding must come from the
+# same version (tools/uniffi-bindgen pins the same). Only the scaffolding feature: cargo_metadata and the generators
+# stay in the build tool, never in the library the apps ship. MPL-2.0: see deny.toml.
+uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
