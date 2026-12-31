@@ -11,7 +11,7 @@ const KDF: KdfParams = KdfParams::MIN; // the floor, so the tests run quickly; s
 const CANARY: &str = "HEARTH-PLAINTEXT-CANARY-store-test";
 
 fn ctx(now: u64, boot: &str) -> Context {
-    Context { now_ms: now, boot_session_id: boot.into() }
+    Context::new(now, boot)
 }
 fn pin(p: &str) -> Passcode {
     Passcode::pin(p, &Rules::apps()).unwrap()
@@ -45,12 +45,18 @@ fn a_copied_store_file_is_unreadable_without_the_passcode_and_the_device() {
     let stolen = dir.join("stolen");
     std::fs::copy(dir.join("store"), &stolen).unwrap();
     let mut t = Store::open(FileBackend::open(&stolen).unwrap()).unwrap();
-    // ...and has not the device: even the right passcode opens nothing
+    // ...and has not the device: even the right passcode opens nothing (format v2: the lock counters' MAC is keyed by
+    // the device secret, so another device's answer is "tampered with", and the copy arms its longest delay)
     let other_device = SecretBytes::random().unwrap();
-    assert!(matches!(t.unlock(&pin("402917"), &other_device, &ctx(2, "x")), Err(StoreError::WrongPasscode { failed: 1, .. })));
+    assert!(matches!(t.unlock(&pin("402917"), &other_device, &ctx(2, "x")), Err(StoreError::Tampered(_))));
+    assert!(t.is_locked());
     // ...guessing passcodes with the device's secret too (a full backup of the home directory) still needs the passcode
+    // (a fresh copy: the wrong-device attempt above left its own counter MAC in the first one)
+    let stolen2 = dir.join("stolen2");
+    std::fs::copy(dir.join("store"), &stolen2).unwrap();
+    let mut t = Store::open(FileBackend::open(&stolen2).unwrap()).unwrap();
     let copied_secret = FileDeviceSecret::open_or_create(&dir.join("device.secret")).unwrap();
-    assert!(matches!(t.unlock(&pin("111111"), &copied_secret, &ctx(3, "x")), Err(StoreError::WrongPasscode { failed: 2, .. })));
+    assert!(matches!(t.unlock(&pin("111111"), &copied_secret, &ctx(3, "x")), Err(StoreError::WrongPasscode { failed: 1, .. })));
     assert!(t.is_locked());
     assert_eq!(t.list("messages").unwrap_err(), StoreError::Locked);
     // both: open (the passcode and the device together are the key)
@@ -98,14 +104,16 @@ fn no_plaintext_canary_in_the_store_bytes() {
     let mut m = Store::create(mem.clone(), &pin("402917"), &device, KDF, LockPolicy::default(), &ctx(1, "b")).unwrap();
     m.put("a", b"1", b"one").unwrap();
     m.put("a", b"2", b"two").unwrap();
+    m.flush().unwrap();
     mem = m.into_backend();
     let names: Vec<String> = mem.records().keys().filter(|k| k.starts_with("r/")).cloned().collect();
     let (one, two) = (mem.get(&names[0]).unwrap().unwrap(), mem.get(&names[1]).unwrap().unwrap());
     mem.put(&names[0], &two).unwrap();
     mem.put(&names[1], &one).unwrap();
     let mut m = Store::open(mem).unwrap();
-    m.unlock(&pin("402917"), &device, &ctx(2, "b")).unwrap();
-    assert!(matches!(m.list("a"), Err(StoreError::Corrupt(_))));
+    // format v2: the swapped records change the record set's digest, so the unlock itself says the store was changed
+    assert!(matches!(m.unlock(&pin("402917"), &device, &ctx(2, "b")), Err(StoreError::Tampered(_))));
+    assert!(m.is_locked());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -318,6 +326,7 @@ fn the_browser_bridge_two_steps_and_a_journal() {
     let p = Passcode::animals(&(0..9).map(AnimalId).collect::<Vec<_>>(), &rules).unwrap();
     let mut s = Store::create(JournalBackend::new(), &p, &webcrypto, KDF, daily, &ctx(0, "tab-1")).unwrap();
     s.put("m", b"k", CANARY.as_bytes()).unwrap();
+    s.flush().unwrap(); // the header's digest covers the record before the page writes the batch
     let (cleared, changes) = s.backend_mut().take_changes();
     assert!(cleared, "a new store starts from nothing");
     assert!(changes.iter().any(|(n, _)| n == "header"));
@@ -325,6 +334,9 @@ fn the_browser_bridge_two_steps_and_a_journal() {
     assert!(!idb.iter().any(|(_, v)| contains(v, CANARY.as_bytes())));
     // a new page load: the records come back from IndexedDB
     let mut s = Store::open(JournalBackend::load(idb)).unwrap();
+    // format v2: the page asks the device key once for the counters' MAC key before any two-step call
+    assert!(matches!(s.begin_unlock(&p, &ctx(10, "tab-2")), Err(StoreError::DeviceSecret(_))), "the counter key first");
+    s.set_counter_key(&webcrypto.mix(&counter_challenge()).unwrap(), &ctx(10, "tab-2")).unwrap();
     let pending = s.begin_unlock(&p, &ctx(10, "tab-2")).unwrap();
     let answer = webcrypto.mix(&pending.challenge()).unwrap();
     s.finish_unlock(pending, &answer, None, &ctx(10, "tab-2")).unwrap();

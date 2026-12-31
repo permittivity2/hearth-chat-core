@@ -209,10 +209,20 @@ impl std::fmt::Display for DeviceProblem {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct TrustStore {
     accounts: BTreeMap<String, KnownAccount>,
+    /// When each account's list was last taken in from the server (`update`, whatever it answered), in this process:
+    /// never saved, so "fresh" means fetched in this run ([`crate::LIST_FRESH_MS`]).
+    fetched: BTreeMap<String, u64>,
 }
+
+impl PartialEq for TrustStore {
+    fn eq(&self, other: &Self) -> bool {
+        self.accounts == other.accounts
+    }
+}
+impl Eq for TrustStore {}
 
 impl TrustStore {
     pub fn get(&self, address: &str) -> Option<&KnownAccount> {
@@ -220,6 +230,14 @@ impl TrustStore {
     }
     pub fn addresses(&self) -> Vec<String> {
         self.accounts.keys().cloned().collect()
+    }
+    /// When this process last fetched the account's list from the server and took it in (`None`: not in this run).
+    pub fn fetched_at(&self, address: &str) -> Option<u64> {
+        self.fetched.get(&address.trim().to_lowercase()).copied()
+    }
+    /// Is the account's list fresh: fetched within `within_ms` of `now_ms` in this run?
+    pub fn is_fresh(&self, address: &str, now_ms: u64, within_ms: u64) -> bool {
+        self.fetched_at(address).map(|t| now_ms.saturating_sub(t) <= within_ms).unwrap_or(false)
     }
 
     /// Take in a signed list fetched from the server (`chat-identity`). Refused: a list that does not verify, is of
@@ -234,6 +252,7 @@ impl TrustStore {
             return Err(CoreError::Refused("the device list is dated in the future".into()));
         }
         let bytes = signed.to_cbor();
+        self.fetched.insert(address.clone(), now_ms);
         let Some(known) = self.accounts.get_mut(&address) else {
             self.accounts.insert(
                 address.clone(),
@@ -359,7 +378,7 @@ impl TrustStore {
                 );
             }
         }
-        Ok(TrustStore { accounts })
+        Ok(TrustStore { accounts, fetched: BTreeMap::new() })
     }
 }
 

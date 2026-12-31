@@ -146,7 +146,7 @@ fn now_ms() -> u64 {
 fn context() -> Context {
     let boot =
         std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into());
-    Context { now_ms: now_ms(), boot_session_id: boot }
+    Context { now_ms: now_ms(), boot_session_id: boot, mono_ms: None }
 }
 
 fn read_passcode(path: &Path) -> Res<Passcode> {
@@ -697,7 +697,7 @@ fn run(args: Vec<String>) -> Res<i32> {
                     .filter(|d| d["revoked_at"].is_null() && !d["revoked"].as_bool().unwrap_or(false))
                     .filter_map(|d| d["device_id"].as_str().map(String::from))
                     .collect();
-                for old in st.device.stale_own_devices(&ids) {
+                for old in st.device.stale_own_devices(&ids).map_err(|e| e.to_string())? {
                     api.ok("DELETE", &format!("/chat/devices/{old}"), Some(&id), None)?;
                     println!("removed-device {old}: this account's device from before, not on the new signed list");
                 }

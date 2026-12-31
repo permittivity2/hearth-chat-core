@@ -33,7 +33,8 @@ use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{random::OpenMlsRand, OpenMlsProvider};
 
 use crate::identity::{AccountIdentity, DeviceProblem, TrustStore};
-use crate::{mls, CoreError, Result, CIPHERSUITE, MAX_GROUP_ACCOUNTS, MAX_PAST_EPOCHS};
+use crate::sync::Event;
+use crate::{mls, CoreError, Result, CIPHERSUITE, DEFAULT_KEY_PACKAGE_LIFETIME_SECS, LIST_FRESH_MS, MAX_GROUP_ACCOUNTS, MAX_PAST_EPOCHS};
 
 /// A key package as the directory hands it out: whose, which device, the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,51 @@ pub struct GroupInfo {
     pub inviter: Option<DeviceIdentity>,
 }
 
+/// A Welcome came for a conversation this device had state of already (0.1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Replaced {
+    /// The epoch of the state this device held.
+    pub previous_epoch: u64,
+    /// The members of that state.
+    pub previous_members: Vec<DeviceIdentity>,
+    /// The old state was still ACTIVE (this device never saw a removal), so nothing was replaced yet: the Welcome
+    /// waits until [`Device::confirm_replace`] or [`Device::decline_replace`]. False: the old state was inactive
+    /// (removed or left) and was replaced at once, as in 0.1.1.
+    pub needs_confirmation: bool,
+}
+
+/// What a Welcome did ([`Device::welcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcomed {
+    pub group_id: Vec<u8>,
+    pub replaced: Option<Replaced>,
+}
+
+/// A Welcome kept aside: it would replace a live state of the conversation (0.1.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingReplacement {
+    pub group_id: Vec<u8>,
+    /// The epoch the new state would be at.
+    pub epoch: u64,
+    /// The device whose Welcome it is (from the Welcome's signature).
+    pub inviter: Option<DeviceIdentity>,
+    /// The members of the new state.
+    pub members: Vec<DeviceIdentity>,
+    /// The epoch of the live state it would replace.
+    pub previous_epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingWelcome {
+    welcome: Vec<u8>,
+    request: bool,
+    epoch: u64,
+    inviter: Option<DeviceIdentity>,
+    /// Each new member with its MLS signature key (for the device-list check).
+    members: Vec<(DeviceIdentity, Vec<u8>)>,
+    previous_epoch: u64,
+}
+
 pub struct Device {
     identity: DeviceIdentity,
     provider: OpenMlsRustCrypto,
@@ -91,6 +137,8 @@ pub struct Device {
     info: BTreeMap<Vec<u8>, GroupInfo>,
     trust: TrustStore,
     account: Option<AccountIdentity>,
+    /// Welcomes over a live state, waiting for the person (0.1.2).
+    pending: BTreeMap<Vec<u8>, PendingWelcome>,
 }
 
 fn group_config() -> MlsGroupCreateConfig {
@@ -152,6 +200,7 @@ impl Device {
             info: BTreeMap::new(),
             trust: TrustStore::default(),
             account: None,
+            pending: BTreeMap::new(),
         })
     }
 
@@ -268,11 +317,18 @@ impl Device {
     // ---- key packages -----------------------------------------------------------------------------------------------
 
     /// `n` key packages for `chat-keypackages-upload` (each is used once), or with `last_resort` one that may be used
-    /// again when the others run out.
+    /// again when the others run out. Valid for [`DEFAULT_KEY_PACKAGE_LIFETIME_SECS`] (six months) from now.
     pub fn key_packages(&self, n: usize, last_resort: bool) -> Result<Vec<Vec<u8>>> {
+        self.key_packages_with_lifetime(n, last_resort, DEFAULT_KEY_PACKAGE_LIFETIME_SECS)
+    }
+
+    /// [`Device::key_packages`] with an explicit lifetime in seconds (a client's setting). A key package past its
+    /// lifetime is refused by every other client (`KeyPackageIn::validate`), so a device that may be left alone for
+    /// long uploads long-lived ones and refills at every start and sync.
+    pub fn key_packages_with_lifetime(&self, n: usize, last_resort: bool, lifetime_secs: u64) -> Result<Vec<Vec<u8>>> {
         (0..n)
             .map(|_| {
-                let mut b = KeyPackage::builder();
+                let mut b = KeyPackage::builder().key_package_lifetime(Lifetime::new(lifetime_secs));
                 if last_resort {
                     b = b.mark_as_last_resort();
                 }
@@ -345,11 +401,19 @@ impl Device {
 
     /// The devices of THIS account the relay still holds (`chat-devices`) that are not on its current signed list:
     /// after setting chat up again with a new identity, remove each with `chat-device-remove` (docs/format-v1.md
-    /// section 8.5). This device itself is never among them.
-    pub fn stale_own_devices(&self, relay_device_ids: &[String]) -> Vec<String> {
-        let listed: Vec<String> =
-            self.trust.get(&self.identity.address).map(|k| k.list.devices.iter().map(|d| d.id.clone()).collect()).unwrap_or_default();
-        relay_device_ids.iter().filter(|d| **d != self.identity.device_id && !listed.contains(d)).cloned().collect()
+    /// section 8.5). This device itself is never among them. Only the device that holds the account's identity key
+    /// answers, and only with the account's list known: with no list, 0.1.1 named EVERY other device (a relay
+    /// answering 404 for `chat-identity` could have made a client revoke all of its person's devices); now it is
+    /// [`CoreError::Untrusted`] (`NoList`) -- fetch the list first.
+    pub fn stale_own_devices(&self, relay_device_ids: &[String]) -> Result<Vec<String>> {
+        if self.account.is_none() {
+            return Err(CoreError::Refused("only the device that holds the account's identity key retires its old devices".into()));
+        }
+        let Some(k) = self.trust.get(&self.identity.address) else {
+            return Err(CoreError::Untrusted(DeviceProblem::NoList(self.identity.address.clone())));
+        };
+        let listed: Vec<&str> = k.list.devices.iter().map(|d| d.id.as_str()).collect();
+        Ok(relay_device_ids.iter().filter(|d| **d != self.identity.device_id && !listed.contains(&d.as_str())).cloned().collect())
     }
 
     /// The conversation's members as this device shows them: every member except those its account's signed list
@@ -384,12 +448,26 @@ impl Device {
         Ok(out)
     }
 
-    /// Commit the removal of the stale members (`None` when there are none).
-    pub fn remove_stale(&mut self, gid: &[u8]) -> Result<Option<Outgoing>> {
-        let ids: Vec<String> = self.stale_members(gid)?.into_iter().map(|m| m.device_id).collect();
-        if ids.is_empty() {
+    /// Commit the removal of the stale members (`None` when there are none). A member is judged stale by THIS
+    /// device's copy of its account's list, which a relay can keep old (withhold the version that approved a new
+    /// phone): so the copy must have been fetched again within [`LIST_FRESH_MS`] of `now_ms`, in this run
+    /// (`TrustStore::update`), else [`CoreError::RefetchRequired`] names the addresses to fetch. Never call it on a
+    /// timer: it is a person's action, with the list version shown.
+    pub fn remove_stale(&mut self, gid: &[u8], now_ms: u64) -> Result<Option<Outgoing>> {
+        let stale = self.stale_members(gid)?;
+        if stale.is_empty() {
             return Ok(None);
         }
+        let mut old: Vec<String> = vec![];
+        for m in &stale {
+            if !self.trust.is_fresh(&m.address, now_ms, LIST_FRESH_MS) && !old.contains(&m.address) {
+                old.push(m.address.clone());
+            }
+        }
+        if !old.is_empty() {
+            return Err(CoreError::RefetchRequired(old));
+        }
+        let ids: Vec<String> = stale.into_iter().map(|m| m.device_id).collect();
         self.remove(gid, &ids).map(Some)
     }
 
@@ -662,6 +740,12 @@ impl Device {
         Self::outgoing(g, gid, epoch, commit, welcome).map(Some)
     }
 
+    /// Is a commit of this device's own pending (made, not yet accepted or refused)? A client recovering from a crash
+    /// between saving and posting asks this before it re-posts.
+    pub fn has_pending_commit(&self, gid: &[u8]) -> Result<bool> {
+        Ok(self.group(gid)?.pending_commit().is_some())
+    }
+
     /// The server accepted the pending commit: merge it (the conversation moves to the next epoch).
     pub fn commit_accepted(&mut self, gid: &[u8]) -> Result<()> {
         let provider = &self.provider;
@@ -690,43 +774,67 @@ impl Device {
 
     /// Join from a Welcome (a `welcome` item of `chat-changes`): answers the group id. The conversation is a message
     /// request when `server_says_request` (the server's flag, from the person's settings) or when the inviting
-    /// account shares no accepted conversation with this device.
+    /// account shares no accepted conversation with this device. A Welcome over a live state of the conversation is
+    /// kept aside ([`CoreError::ReplaceNeedsConfirmation`]; see [`Device::welcome`]).
     pub fn join(&mut self, welcome: &[u8]) -> Result<Vec<u8>> {
         self.join_flagged(welcome, false)
     }
 
     pub fn join_flagged(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Vec<u8>> {
-        // A failed join changes nothing: OpenMLS deletes the key package (and may delete a replaced group) before the
-        // join can still fail, so the device's storage is put back as it was on any error. The key package stays
-        // usable, and the device can be welcomed again with it.
-        let snapshot = self.provider.storage().values.read().expect("storage lock").clone();
-        let r = self.join_inner(welcome, server_says_request);
-        if r.is_err() {
-            *self.provider.storage().values.write().expect("storage lock") = snapshot;
+        let w = self.welcome(welcome, server_says_request)?;
+        if matches!(&w.replaced, Some(r) if r.needs_confirmation) {
+            return Err(CoreError::ReplaceNeedsConfirmation(w.group_id));
         }
-        r
+        Ok(w.group_id)
     }
 
-    fn join_inner(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Vec<u8>> {
+    /// Take in a Welcome. Three cases (0.1.2, format-v1 section 7 "Added back"):
+    /// - a conversation this device has no state of: joined;
+    /// - a conversation this device holds an INACTIVE state of (removed, or left) at an earlier epoch: the old state is
+    ///   replaced at once (`replaced: Some(needs_confirmation: false)`);
+    /// - a conversation this device holds an ACTIVE state of, at an earlier epoch: a device removed and added back
+    ///   while away sees exactly this -- and so does a member who builds a FORK under the same group id and welcomes
+    ///   this device into it. The core cannot tell them apart, so nothing is replaced: the Welcome is kept aside
+    ///   (`replaced: Some(needs_confirmation: true)`, [`Device::pending_replacement`]) until the person confirms
+    ///   ([`Device::confirm_replace`]) or declines ([`Device::decline_replace`]); the live state stands meanwhile and
+    ///   keeps reading the conversation. A Welcome not later than the state held is a replay and is refused.
+    ///
+    /// Only a Welcome that decrypted with one of this device's own key packages (HPKE: a relay cannot make one) and
+    /// whose group info verifies does anything; a failed join changes nothing (OpenMLS deletes the key package before
+    /// a join can still fail, so the device's storage is put back as it was on any error).
+    pub fn welcome(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Welcomed> {
+        self.welcome_with(welcome, server_says_request, false)
+    }
+
+    fn welcome_with(&mut self, welcome: &[u8], server_says_request: bool, confirmed: bool) -> Result<Welcomed> {
+        let snapshot = self.provider.storage().values.read().expect("storage lock").clone();
+        let r = self.welcome_inner(welcome, server_says_request, confirmed);
+        if !matches!(&r, Ok((_, true))) {
+            // an error, or a preview that must leave the live state as it was
+            *self.provider.storage().values.write().expect("storage lock") = snapshot;
+        }
+        r.map(|(w, _)| w)
+    }
+
+    /// Answers the outcome and whether the storage changes are to be kept.
+    fn welcome_inner(&mut self, welcome: &[u8], server_says_request: bool, confirmed: bool) -> Result<(Welcomed, bool)> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|e| CoreError::Refused(format!("not an MLS message: {e:?}")))?;
         let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(CoreError::Refused("not a Welcome".into())) };
         let processed = ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), w).map_err(mls)?;
         let gid = processed.unverified_group_info().group_id().as_slice().to_vec();
         let new_epoch = processed.unverified_group_info().epoch().as_u64();
-        // Welcomed back into a conversation this device has state of: removed (or left) and now added again -- also
-        // when it was removed AND added back while away, so it never saw the removal and its state still looks active.
-        // The old state is replaced only by a LATER epoch (an equal or older one is a replay), and only by a Welcome
-        // that decrypted with one of this device's own key packages (above, by HPKE: a relay cannot make one) and
-        // whose group info verifies (below); if anything after this fails, the device's storage is put back.
         let known = self.known_accounts();
-        let replacing = match self.groups.get_mut(&gid) {
-            None => false,
+        let (replaced, preview) = match self.groups.get_mut(&gid) {
+            None => (None, false),
             Some(old) if old.epoch().as_u64() >= new_epoch => {
                 return Err(CoreError::Refused("a Welcome not later than this device's state of the conversation (a replay)".into()))
             }
             Some(old) => {
+                let previous_epoch = old.epoch().as_u64();
+                let previous_members = old.members().map(|m| identity_of(&m.credential)).collect::<Result<Vec<_>>>()?;
+                let needs_confirmation = old.is_active() && !confirmed;
                 old.delete(self.provider.storage()).map_err(mls)?;
-                true
+                (Some(Replaced { previous_epoch, previous_members, needs_confirmation }), needs_confirmation)
             }
         };
         let staged = processed.into_staged_welcome(&self.provider, None).map_err(mls)?;
@@ -735,22 +843,120 @@ impl Device {
         if g.group_id().as_slice() != gid.as_slice() {
             return Err(CoreError::Refused("the Welcome's group is not the one it named".into()));
         }
-        if g.members().filter_map(|m| identity_of(&m.credential).ok()).map(|i| i.address).collect::<BTreeSet<_>>().len()
-            > MAX_GROUP_ACCOUNTS
-        {
+        let members: Vec<(DeviceIdentity, Vec<u8>)> =
+            g.members().map(|m| identity_of(&m.credential).map(|i| (i, m.signature_key.clone()))).collect::<Result<Vec<_>>>()?;
+        if members.iter().map(|(i, _)| i.address.clone()).collect::<BTreeSet<_>>().len() > MAX_GROUP_ACCOUNTS {
             // joined by MLS, but more people than a conversation holds: refused (the storage is put back)
             return Err(CoreError::TooManyMembers(MAX_GROUP_ACCOUNTS + 1));
         }
         let request = server_says_request || inviter.as_ref().map(|i| !known.contains(&i.address)).unwrap_or(true);
-        let name = if replacing { self.info.get(&gid).map(|i| i.name.clone()).unwrap_or_default() } else { String::new() };
+        if preview {
+            // the live state stands: the Welcome waits for the person (the storage is put back by the caller)
+            let previous_epoch = replaced.as_ref().map(|r| r.previous_epoch).unwrap_or(0);
+            self.pending.insert(
+                gid.clone(),
+                PendingWelcome { welcome: welcome.to_vec(), request, epoch: new_epoch, inviter, members, previous_epoch },
+            );
+            return Ok((Welcomed { group_id: gid, replaced }, false));
+        }
+        let name = if replaced.is_some() { self.info.get(&gid).map(|i| i.name.clone()).unwrap_or_default() } else { String::new() };
         self.groups.insert(gid.clone(), g);
         self.info.insert(gid.clone(), GroupInfo { name, request, inviter });
-        Ok(gid)
+        self.pending.remove(&gid);
+        Ok((Welcomed { group_id: gid, replaced }, true))
     }
 
-    /// Decrypt and process one message of a conversation (crate::sync calls this with the server's claim for a commit).
-    pub(crate) fn process_raw(&mut self, gid: &[u8], bytes: &[u8], claimed: Option<(&[String], &[String])>) -> Result<crate::sync::Event> {
-        use crate::sync::Event;
+    /// The conversations whose replacement waits for the person.
+    pub fn pending_replacements(&self) -> Vec<Vec<u8>> {
+        self.pending.keys().cloned().collect()
+    }
+
+    /// What the Welcome kept aside for a conversation would make of it.
+    pub fn pending_replacement(&self, gid: &[u8]) -> Option<PendingReplacement> {
+        self.pending.get(gid).map(|p| PendingReplacement {
+            group_id: gid.to_vec(),
+            epoch: p.epoch,
+            inviter: p.inviter.clone(),
+            members: p.members.iter().map(|(i, _)| i.clone()).collect(),
+            previous_epoch: p.previous_epoch,
+        })
+    }
+
+    /// The device-list problems of the members a kept-aside Welcome would bring in.
+    fn pending_problems(&self, p: &PendingWelcome) -> Vec<DeviceProblem> {
+        let mut out = vec![];
+        for (id, key) in &p.members {
+            if let Err(pr) = self.trust.check_device(&id.address, &id.device_id, key) {
+                if !out.contains(&pr) {
+                    out.push(pr);
+                }
+            }
+        }
+        out
+    }
+
+    /// The person confirmed: the live state of the conversation is dropped and the kept-aside Welcome joined. Answers
+    /// the `Joined` event as an ingest would have.
+    pub fn confirm_replace(&mut self, gid: &[u8]) -> Result<Event> {
+        let p = self.pending.remove(gid).ok_or(CoreError::Refused("no replacement waits for that conversation".into()))?;
+        let w = match self.welcome_with(&p.welcome, p.request, true) {
+            Ok(w) => w,
+            Err(e) => {
+                // (the state moved on since: a later Welcome, a replay now) -- the live state stands
+                self.pending.insert(gid.to_vec(), p);
+                return Err(e);
+            }
+        };
+        let info = self.info(&w.group_id)?;
+        Ok(Event::Joined {
+            epoch: self.epoch(&w.group_id)?,
+            members: self.members(&w.group_id)?,
+            inviter: info.inviter,
+            request: info.request,
+            problems: self.check_group(&w.group_id)?,
+            replaced: w.replaced,
+            group_id: w.group_id,
+        })
+    }
+
+    /// The person declined: the kept-aside Welcome is dropped; the live state stands (and the key package it used is
+    /// still in this device's storage, since the preview never kept its changes).
+    pub fn decline_replace(&mut self, gid: &[u8]) -> Result<()> {
+        self.pending.remove(gid).map(|_| ()).ok_or(CoreError::Refused("no replacement waits for that conversation".into()))
+    }
+
+    /// The `Joined` event for a Welcome taken in by [`Device::welcome`] (a kept-aside one describes the state it would
+    /// make, with `replaced.needs_confirmation`).
+    pub(crate) fn joined_event(&self, w: Welcomed) -> Result<Event> {
+        if matches!(&w.replaced, Some(r) if r.needs_confirmation) {
+            let p = self.pending.get(&w.group_id).ok_or(CoreError::UnknownGroup)?;
+            return Ok(Event::Joined {
+                epoch: p.epoch,
+                members: p.members.iter().map(|(i, _)| i.clone()).collect(),
+                inviter: p.inviter.clone(),
+                request: p.request,
+                problems: self.pending_problems(p),
+                replaced: w.replaced,
+                group_id: w.group_id,
+            });
+        }
+        let info = self.info(&w.group_id)?;
+        Ok(Event::Joined {
+            epoch: self.epoch(&w.group_id)?,
+            members: self.members(&w.group_id)?,
+            inviter: info.inviter,
+            request: info.request,
+            problems: self.check_group(&w.group_id)?,
+            replaced: w.replaced,
+            group_id: w.group_id,
+        })
+    }
+
+    /// Decrypt and process one message of a conversation. `expected`: what the server LABELLED the item, checked
+    /// against what the bytes turn out to be (0.1.2): a commit delivered as an `app` or `proposal` item would skip
+    /// the membership-claim check, so it is refused as a lie of the server, not merged; an application message or a
+    /// proposal under another label likewise.
+    pub(crate) fn process_raw(&mut self, gid: &[u8], bytes: &[u8], expected: Expected<'_>) -> Result<Event> {
         let provider = &self.provider;
         let me = self.identity.clone();
         let g = self.groups.get_mut(gid).ok_or(CoreError::UnknownGroup)?;
@@ -765,7 +971,25 @@ impl Device {
         let processed = g.process_message(provider, pm).map_err(mls)?;
         let sender = identity_of(processed.credential())?;
         let epoch = processed.epoch().as_u64();
-        match processed.into_content() {
+        let content = processed.into_content();
+        let is = match &content {
+            ProcessedMessageContent::ApplicationMessage(_) => "an application message",
+            ProcessedMessageContent::StagedCommitMessage(_) => "a commit",
+            ProcessedMessageContent::ProposalMessage(_) => "a proposal",
+            _ => "another message",
+        };
+        let fits = match (&expected, &content) {
+            (Expected::Any, _) => true,
+            (Expected::App, ProcessedMessageContent::ApplicationMessage(_)) => true,
+            (Expected::Commit(..), ProcessedMessageContent::StagedCommitMessage(_)) => true,
+            (Expected::Proposal, ProcessedMessageContent::ProposalMessage(_)) => true,
+            _ => false,
+        };
+        if !fits {
+            // refused, not merged (a staged commit dropped here changes nothing)
+            return Err(CoreError::ServerLied(format!("the server filed {is} as {} item", expected.label())));
+        }
+        match content {
             ProcessedMessageContent::ApplicationMessage(a) => {
                 let envelope = Envelope::open(&a.into_bytes())?;
                 if let Body::GroupMeta { name } = &envelope.body {
@@ -776,7 +1000,7 @@ impl Device {
             ProcessedMessageContent::StagedCommitMessage(sc) => {
                 // who the commit adds and removes, from the commit itself
                 let (added, removed) = commit_claims(g, &sc)?;
-                if let Some((c_add, c_rem)) = claimed {
+                if let Expected::Commit(c_add, c_rem) = expected {
                     let (mut a, mut r) = (ids(&added), ids(&removed));
                     let (mut ca, mut cr) = (c_add.to_vec(), c_rem.to_vec());
                     a.sort();
@@ -854,6 +1078,32 @@ impl Device {
                 cbor::map(f)
             })
             .collect();
+        let pending = self
+            .pending
+            .iter()
+            .map(|(g, p)| {
+                let mut f = vec![
+                    ("gid", Value::Bytes(g.clone())),
+                    ("welcome", Value::Bytes(p.welcome.clone())),
+                    ("request", Value::Bool(p.request)),
+                    ("epoch", Value::Integer(p.epoch.into())),
+                    ("prev", Value::Integer(p.previous_epoch.into())),
+                    (
+                        "members",
+                        Value::Array(
+                            p.members
+                                .iter()
+                                .map(|(i, k)| Value::Array(vec![Value::Bytes(i.to_bytes()), Value::Bytes(k.clone())]))
+                                .collect(),
+                        ),
+                    ),
+                ];
+                if let Some(inv) = &p.inviter {
+                    f.push(("inviter", Value::Bytes(inv.to_bytes())));
+                }
+                cbor::map(f)
+            })
+            .collect();
         let mut rec = vec![
             ("v", Value::Integer(1.into())),
             ("identity", Value::Bytes(self.identity.to_bytes())),
@@ -865,6 +1115,7 @@ impl Device {
             ),
             ("info", Value::Array(info)),
             ("trust", Value::Bytes(self.trust.to_cbor())),
+            ("pending", Value::Array(pending)),
         ];
         if let Some(a) = &self.account {
             rec.push(("account", Value::Bytes(a.to_bytes().expect("a list that was valid stays valid"))));
@@ -933,14 +1184,69 @@ impl Device {
             Some(Value::Bytes(a)) => Some(AccountIdentity::from_bytes(a)?),
             _ => None,
         };
-        Ok(Device { identity, provider, signer, groups, info, trust, account })
+        let mut pending = BTreeMap::new();
+        if let Some(Value::Array(ps)) = cbor::get(&m, "pending") {
+            for p in ps {
+                let inviter = match cbor::get(p, "inviter") {
+                    Some(Value::Bytes(b)) => Some(DeviceIdentity::from_bytes(b)?),
+                    _ => None,
+                };
+                let mut members = vec![];
+                if let Some(Value::Array(ms)) = cbor::get(p, "members") {
+                    for e in ms {
+                        match e {
+                            Value::Array(pair) if pair.len() == 2 => match (&pair[0], &pair[1]) {
+                                (Value::Bytes(i), Value::Bytes(k)) => members.push((DeviceIdentity::from_bytes(i)?, k.clone())),
+                                _ => return Err(st("a pending member is two byte strings")),
+                            },
+                            _ => return Err(st("a pending member is a pair")),
+                        }
+                    }
+                }
+                pending.insert(
+                    cbor::get_bytes(p, "gid")?,
+                    PendingWelcome {
+                        welcome: cbor::get_bytes(p, "welcome")?,
+                        request: matches!(cbor::get(p, "request"), Some(Value::Bool(true))),
+                        epoch: cbor::get_uint(p, "epoch")?,
+                        inviter,
+                        members,
+                        previous_epoch: cbor::get_uint(p, "prev")?,
+                    },
+                );
+            }
+        }
+        Ok(Device { identity, provider, signer, groups, info, trust, account, pending })
     }
 
-    /// Forget a conversation on this device (after it was removed, or left).
+    /// Forget a conversation on this device (after it was removed, or left). A Welcome kept aside for it goes too.
     pub fn forget(&mut self, gid: &[u8]) -> Result<()> {
+        self.pending.remove(gid);
         let mut g = self.groups.remove(gid).ok_or(CoreError::UnknownGroup)?;
         self.info.remove(gid);
         g.delete(self.provider.storage()).map_err(mls)
+    }
+}
+
+/// What the server labelled a change item, for [`Device::process_raw`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Expected<'a> {
+    /// A direct hand-over of bytes (tests): anything.
+    Any,
+    App,
+    Proposal,
+    /// A commit, with the server's clear-text claim (added, removed).
+    Commit(&'a [String], &'a [String]),
+}
+
+impl Expected<'_> {
+    fn label(&self) -> &'static str {
+        match self {
+            Expected::Any => "any",
+            Expected::App => "an `app`",
+            Expected::Proposal => "a `proposal`",
+            Expected::Commit(..) => "a `commit`",
+        }
     }
 }
 

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use hearth_chat_core::format::devicelist::SignedDeviceList;
 use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
-use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing, Proposal};
+use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing, Proposal, Replaced};
 
 const NOW: u64 = 1_767_000_000_000;
 
@@ -763,10 +763,20 @@ fn removed_while_away_readded_while_away_then_the_device_syncs() {
     ann.add(&mut r, &g, "bob@example.com");
     cat.sync(&r);
     // bob comes back: the relay hands him only the new Welcome (he never sees the removal); his state still looks
-    // active at the old epoch, the Welcome is later: he is welcomed back
+    // active at the old epoch, the Welcome is later. Since 0.1.2 the core cannot tell this from a fork a member built
+    // under the same id: the Welcome waits for bob's word, his live state stands meanwhile
     let welcome = r.welcomes.iter().rev().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
     assert!(bob.dev.is_active(&g).unwrap());
-    assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { .. })));
+    let ev = bob.dev.ingest_one(&welcome).unwrap();
+    let Event::Joined { replaced: Some(rep), epoch, .. } = &ev else { panic!("{ev:?}") };
+    assert!(rep.needs_confirmation && rep.previous_epoch == bob_epoch && *epoch > bob_epoch, "{ev:?}");
+    assert_eq!(bob.dev.epoch(&g).unwrap(), bob_epoch, "nothing replaced yet");
+    assert_eq!(bob.dev.pending_replacements(), vec![g.clone()]);
+    // the pending Welcome survives a restart of the device, then bob confirms
+    bob.dev = Device::restore(&bob.dev.save()).unwrap();
+    let ev = bob.dev.confirm_replace(&g).unwrap();
+    assert!(matches!(&ev, Event::Joined { replaced: Some(Replaced { needs_confirmation: false, .. }), .. }), "{ev:?}");
+    assert!(bob.dev.pending_replacements().is_empty());
     assert!(bob.dev.epoch(&g).unwrap() > bob_epoch);
     bob.cursor = welcome.seq;
     ann.say(&mut r, &g, "welcome back").unwrap();
@@ -811,8 +821,10 @@ fn a_garbled_later_welcome_changes_nothing_and_keeps_the_key_package() {
     forged.body = vec![0u8; 400];
     assert!(bob.dev.ingest_one(&forged).is_err());
     assert_eq!(bob.dev.save(), before.2);
-    // the intact Welcome then joins: the key package was not lost
-    assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { .. })));
+    // the intact Welcome then joins: the key package was not lost (bob never saw his removal, so his state is still
+    // active and the Welcome waits for his word first: 0.1.2)
+    assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { replaced: Some(Replaced { needs_confirmation: true, .. }), .. })));
+    assert!(matches!(bob.dev.confirm_replace(&g), Ok(Event::Joined { .. })));
     bob.cursor = welcome.seq;
     ann.say(&mut r, &g, "after the damaged one").unwrap();
     bob.sync(&r);
@@ -832,7 +844,7 @@ fn an_account_set_up_again_with_a_new_identity() {
     let mut bob = Client::new(&mut r, "bob@example.com", "bob-new-device-00000000", 3);
     // his new device lists the relay's devices of his account and finds the old one to remove
     let relay_devices = vec![bob_old.id(), bob.id()];
-    assert_eq!(bob.dev.stale_own_devices(&relay_devices), vec![bob_old.id()]);
+    assert_eq!(bob.dev.stale_own_devices(&relay_devices).unwrap(), vec![bob_old.id()]);
     // a third party who never met bob starts a chat: the old device is skipped, it works
     let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 3);
     cat.fetch(&r, &["bob@example.com".into()]);
@@ -867,11 +879,12 @@ fn an_account_set_up_again_with_a_new_identity() {
     // in the OLD conversation, bob's old device is now stale for ann: hidden from her view, and she removes it
     assert_eq!(ann.dev.stale_members(&g_old).unwrap().iter().map(|m| m.device_id.clone()).collect::<Vec<_>>(), vec![bob_old.id()]);
     assert!(!ann.dev.listed_members(&g_old).unwrap().iter().any(|m| m.device_id == bob_old.id()));
-    let rm = ann.dev.remove_stale(&g_old).unwrap().unwrap();
+    // (0.1.2: only with bob's list fetched again within two minutes -- ann took his new list in just now at NOW)
+    let rm = ann.dev.remove_stale(&g_old, NOW + 1).unwrap().unwrap();
     assert_eq!(rm.removed, vec![bob_old.id()]);
     r.commit(&ann.id(), &rm).unwrap();
     ann.dev.commit_accepted(&g_old).unwrap();
-    assert!(ann.dev.remove_stale(&g_old).unwrap().is_none());
+    assert!(ann.dev.remove_stale(&g_old, NOW + 1).unwrap().is_none());
     // a swapped key on bob's LISTED new device is still refused (an attack, not staleness)
     let swapped = Device::new("bob@example.com", &bob.id()).unwrap();
     let kp = swapped.key_packages(1, false).unwrap().remove(0);

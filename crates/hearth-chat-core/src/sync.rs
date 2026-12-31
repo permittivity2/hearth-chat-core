@@ -22,9 +22,9 @@
 use hearth_chat_format::credential::DeviceIdentity;
 use hearth_chat_format::envelope::Envelope;
 
-use crate::device::Device;
+use crate::device::{Device, Expected, Replaced};
 use crate::identity::DeviceProblem;
-use crate::{CoreError, Result};
+use crate::{CoreError, Result, MAX_ITEM_BYTES, MAX_PAGE_BYTES};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
@@ -81,6 +81,11 @@ pub enum Event {
         request: bool,
         /// Members not (yet) vouched for by their account's signed list.
         problems: Vec<DeviceProblem>,
+        /// This device had state of the conversation already (0.1.2): replaced at once when that state was inactive
+        /// (removed or left); kept aside -- `needs_confirmation`, nothing replaced yet, the live state keeps reading
+        /// -- when it was active, until [`Device::confirm_replace`] / [`Device::decline_replace`]. The apps show
+        /// "<inviter> welcomed this device into another copy of the conversation (epoch A -> B); members now: ...".
+        replaced: Option<Replaced>,
     },
     /// A message, decrypted: who sent it (from the MLS credential, not from the server) and what.
     Message { group_id: Vec<u8>, sender: DeviceIdentity, envelope: Envelope, epoch: u64 },
@@ -102,35 +107,44 @@ pub enum Event {
 }
 
 impl Device {
-    /// Process one item.
+    /// Process one item. An item whose body is over [`MAX_ITEM_BYTES`] is refused untouched; the server's label
+    /// (`kind`) is checked against what the bytes turn out to be (a commit filed as `app` would skip the
+    /// membership-claim check: refused as [`CoreError::ServerLied`]).
     pub fn ingest_one(&mut self, item: &ChangeItem) -> Result<Event> {
+        if item.body.len() > MAX_ITEM_BYTES {
+            return Err(CoreError::Refused(format!(
+                "an item of {} bytes is over the {} bytes a client takes",
+                item.body.len(),
+                MAX_ITEM_BYTES
+            )));
+        }
         if item.sender_device.as_deref() == Some(self.device_id()) {
             return Err(CoreError::Refused("the server handed back this device's own message".into()));
         }
         match item.kind {
             ChangeKind::Welcome => {
-                let gid = self.join_flagged(&item.body, item.request)?;
-                if gid != item.group_id {
+                let w = self.welcome(&item.body, item.request)?;
+                if w.group_id != item.group_id {
                     // the Welcome is for another group than the server said: keep it under its real id, say so
                     return Err(CoreError::ServerLied("a Welcome filed under another conversation".into()));
                 }
-                let info = self.info(&gid)?;
-                Ok(Event::Joined {
-                    epoch: self.epoch(&gid)?,
-                    members: self.members(&gid)?,
-                    inviter: info.inviter,
-                    request: info.request,
-                    problems: self.check_group(&gid)?,
-                    group_id: gid,
-                })
+                self.joined_event(w)
             }
-            ChangeKind::Commit => self.process_raw(&item.group_id, &item.body, Some((&item.added_devices, &item.removed_devices))),
-            ChangeKind::App | ChangeKind::Proposal => self.process_raw(&item.group_id, &item.body, None),
+            ChangeKind::Commit => {
+                self.process_raw(&item.group_id, &item.body, Expected::Commit(&item.added_devices, &item.removed_devices))
+            }
+            ChangeKind::App => self.process_raw(&item.group_id, &item.body, Expected::App),
+            ChangeKind::Proposal => self.process_raw(&item.group_id, &item.body, Expected::Proposal),
         }
     }
 
-    /// Process a page, in order.
+    /// Process a page, in order. A page whose bodies together are over [`MAX_PAGE_BYTES`] is refused whole (one
+    /// error, nothing processed): a hostile relay does not make a client allocate without bound.
     pub fn ingest(&mut self, items: &[ChangeItem]) -> Vec<Result<Event>> {
+        let total: usize = items.iter().map(|i| i.body.len()).sum();
+        if total > MAX_PAGE_BYTES {
+            return vec![Err(CoreError::Refused(format!("a page of {total} bytes is over the {MAX_PAGE_BYTES} bytes a client takes")))];
+        }
         items.iter().map(|i| self.ingest_one(i)).collect()
     }
 
@@ -159,8 +173,8 @@ impl Device {
         out
     }
 
-    /// Decrypt one message without a claim (a test's direct hand-over of bytes).
+    /// Decrypt one message without a claim or a label (a test's direct hand-over of bytes).
     pub fn process(&mut self, gid: &[u8], bytes: &[u8]) -> Result<Event> {
-        self.process_raw(gid, bytes, None)
+        self.process_raw(gid, bytes, Expected::Any)
     }
 }
