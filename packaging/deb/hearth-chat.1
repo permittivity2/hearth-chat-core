@@ -59,7 +59,8 @@ given by a \fBtoken\fR line under \fBserve\fR. It is kept in memory only and nev
 \fBsetup\fR [\fB\-\-label\fR \fIL\fR] [\fB\-\-join\fR] [\fB\-\-window\fR \fIW\fR] [\fB\-\-wipe\-after\fR \fIN\fR|off]
 Make this terminal a device: the passcode is set, the device registered, key packages uploaded. The account's first
 device makes its identity key and publishes the signed device list; with \fB\-\-join\fR a further device prints the
-\fBapprove\fR line to run on a device that is set up already. The unlock window defaults to daily.
+\fBapprove\fR line to run on a device that is set up already. The unlock window defaults to every open (the passcode
+each time); \fB\-\-window daily\fR or \fBweekly\fR, or \fBlock\-settings\fR later, keeps an unlock longer.
 .TP
 \fBstatus\fR | \fBunlock\fR | \fBlock\fR | \fBlock\-settings\fR | \fBpasscode\-change\fR
 The app lock (see above). \fBpasscode\-change\fR takes the new passcode from \fB\-\-new\-passcode\-fd\fR,

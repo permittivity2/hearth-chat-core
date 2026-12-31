@@ -40,6 +40,7 @@ mk cat cat@example.com 'pin:731406'
 
 t ann setup --label laptop --window every-open; has '"type":"device"' && ok "ann's terminal is set up (PIN)" || bad "ann setup: $(cat "$W/o")"
 hc bob setup --label phone >/dev/null; hc cat setup >/dev/null
+t cat status; jhas '.window=="every-open"' && ok "the unlock window defaults to every open" || bad "default window: $(cat "$W/o")"
 "$BIN" --version | grep -q '^hearth-chat ' && ok "--version" || bad "--version"
 
 G=$(hc ann new bob@example.com --name "Lunch crew" | sed -n 's/.*"type":"conversation","conversation":"\([^"]*\)".*/\1/p' | head -1)

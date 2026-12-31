@@ -835,7 +835,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                 return Err(Fail(USAGE, format!("this terminal is a chat device of {} already (hearth-cli chat status)", cx.address)));
             }
             let label = a.opt("label").unwrap_or_else(|| format!("{} (terminal)", hostname()));
-            let window = parse_window(&a.opt("window").unwrap_or_else(|| "daily".into()))?;
+            let window = parse_window(&a.opt("window").unwrap_or_else(|| "every-open".into()))?;
             let wipe_after = parse_wipe(&a.opt("wipe-after").unwrap_or_else(|| "off".into()))?;
             let n: usize = a.num("key-packages")?.unwrap_or(50) as usize;
             // the passcode first: nothing is registered if none is set
