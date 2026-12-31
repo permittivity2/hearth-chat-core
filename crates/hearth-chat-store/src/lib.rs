@@ -686,6 +686,29 @@ impl<B: Backend> Store<B> {
         Ok(Store { backend, header: Some(header), keys: Keys::locked() })
     }
 
+    /// Read the store again from a fresh backend (another process of the same device wrote it), keeping the keys in
+    /// memory: a long-running client (hearth-chat's `serve`) takes up what a one-shot command wrote without asking for
+    /// the passcode again. The data key never changes (a passcode change re-wraps it), so the keys stay valid; the
+    /// header's settings are checked against their MAC as at an unlock. A wiped store answers [`StoreError::Wiped`]
+    /// and locks.
+    pub fn reload(&mut self, backend: B) -> Result<()> {
+        let Some(h) = backend.get(HEADER)? else {
+            self.keys.zero();
+            self.header = None;
+            self.backend = backend;
+            return Err(StoreError::Wiped);
+        };
+        let header = Header::from_bytes(&h)?;
+        header.kdf.check()?;
+        if self.keys.live && hmac32(self.keys.mac()?, &[&header.settings_bytes()]) != header.mac {
+            self.keys.zero();
+            return Err(StoreError::Tampered("the settings do not match their MAC".into()));
+        }
+        self.backend = backend;
+        self.header = Some(header);
+        Ok(())
+    }
+
     fn header(&self) -> Result<&Header> {
         self.header.as_ref().ok_or(StoreError::Wiped)
     }
@@ -1104,6 +1127,24 @@ mod tests {
         assert_eq!(s.put("m", b"k", b"v").unwrap_err(), StoreError::Locked);
         s.unlock(&pin("402917"), &secret, &ctx(2, "b")).unwrap();
         assert_eq!(&s.get("m", b"k").unwrap().unwrap()[..], b"v");
+    }
+
+    #[test]
+    fn reload_takes_up_another_writers_records_and_keeps_the_keys() {
+        let secret = SecretBytes::new([7; 32]);
+        let mut a = Store::create(MemoryBackend::new(), &pin("402917"), &secret, KDF, LockPolicy::default(), &ctx(1, "b")).unwrap();
+        a.put("m", b"k", b"one").unwrap();
+        // another process opens the same bytes, unlocks, writes
+        let mut b = Store::open(a.backend().clone()).unwrap();
+        b.unlock(&pin("402917"), &secret, &ctx(2, "b")).unwrap();
+        b.put("m", b"k", b"two").unwrap();
+        a.reload(b.backend().clone()).unwrap();
+        assert!(!a.is_locked(), "the keys stayed");
+        assert_eq!(&a.get("m", b"k").unwrap().unwrap()[..], b"two");
+        // a wiped store locks the reader
+        b.wipe().unwrap();
+        assert_eq!(a.reload(b.backend().clone()).unwrap_err(), StoreError::Wiped);
+        assert!(a.is_locked());
     }
 
     #[test]

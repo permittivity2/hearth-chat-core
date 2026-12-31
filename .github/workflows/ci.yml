@@ -65,6 +65,11 @@ jobs:
           tests/wasm/browser.sh target/wasm-pkg/web
       - name: the test client against the relay stub
         run: tests/e2e/testclient.sh target/release/hearth-chat-testclient
+      - name: hearth-chat (the shipped terminal client) against the relay stub, the restart rule with a test-hooks build
+        run: |
+          cargo build --locked --release -p hearth-chat-cli
+          cargo build --locked --release -p hearth-chat-cli --features test-hooks --target-dir target/hooks
+          tests/e2e/hearth-chat.sh target/release/hearth-chat target/hooks/release/hearth-chat
 
   supply-chain:
     runs-on: ubuntu-24.04
@@ -99,15 +104,15 @@ jobs:
           tool: wasm-bindgen@0.2.106
       - name: build
         run: |
-          cargo build --locked --release -p hearth-chat-testclient -p hearth-chat-ffi
+          cargo build --locked --release -p hearth-chat-testclient -p hearth-chat-ffi -p hearth-chat-cli
           cargo build --locked --target wasm32-unknown-unknown -p hearth-chat-wasm --profile release-wasm
           wasm-bindgen --target web --out-dir target/wasm-pkg/web target/wasm32-unknown-unknown/release-wasm/hearth_chat_wasm.wasm
       - name: hashes
         run: |
           mkdir -p out
-          cp target/release/hearth-chat-testclient target/release/libhearth_chat_ffi.so target/wasm32-unknown-unknown/release-wasm/hearth_chat_wasm.wasm out/
+          cp target/release/hearth-chat-testclient target/release/hearth-chat target/release/libhearth_chat_ffi.so target/wasm32-unknown-unknown/release-wasm/hearth_chat_wasm.wasm out/
           cp target/wasm-pkg/web/hearth_chat_wasm_bg.wasm target/wasm-pkg/web/hearth_chat_wasm.js out/
-          (cd out && sha256sum hearth-chat-testclient libhearth_chat_ffi.so hearth_chat_wasm.wasm hearth_chat_wasm_bg.wasm hearth_chat_wasm.js | tee ../SHA256SUMS-${{ matrix.pass }})
+          (cd out && sha256sum hearth-chat-testclient hearth-chat libhearth_chat_ffi.so hearth_chat_wasm.wasm hearth_chat_wasm_bg.wasm hearth_chat_wasm.js | tee ../SHA256SUMS-${{ matrix.pass }})
           rustc --version --verbose
       - uses: actions/upload-artifact@v4
         with:
@@ -127,3 +132,36 @@ jobs:
           cat build-a/SHA256SUMS-a
           cat build-b/SHA256SUMS-b
           diff build-a/SHA256SUMS-a build-b/SHA256SUMS-b && echo "reproducible: every artefact's sha256 is equal on both runners"
+
+  deb:
+    # hearth-chat_<version>_amd64.deb from the same reproducible build (packaging/deb/build-deb.sh); on a tag
+    # hearth-chat-v<version> it is attached to a GitHub release with its SHA256SUMS, which the hearth release script
+    # downloads by tag and checks before it goes into the apt repo (docs/packaging.md)
+    needs: [test, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      RUSTFLAGS: "--remap-path-prefix=/home/runner/work/hearth-chat-core/hearth-chat-core=/src --remap-path-prefix=/home/runner/.cargo=/cargo --remap-path-prefix=/home/runner/.rustup=/rustup"
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq lintian
+      - name: build the binary and the package
+        run: |
+          cargo build --locked --release -p hearth-chat-cli
+          packaging/deb/build-deb.sh target/release/hearth-chat out-deb
+          lintian --fail-on error,warning out-deb/hearth-chat_*_amd64.deb
+          (cd out-deb && sha256sum hearth-chat_*_amd64.deb | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hearth-chat-deb
+          path: out-deb/
+          retention-days: 30
+      - name: the release (tags hearth-chat-v*)
+        if: startsWith(github.ref, 'refs/tags/hearth-chat-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" out-deb/*.deb out-deb/SHA256SUMS --title "${GITHUB_REF_NAME}" --notes "hearth-chat ${GITHUB_REF_NAME#hearth-chat-v}: the terminal client, amd64. sha256 in SHA256SUMS."

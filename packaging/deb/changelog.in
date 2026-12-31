@@ -1,0 +1,5 @@
+hearth-chat (@VERSION@) unstable; urgency=medium
+
+  * The terminal client of Hearth Chat, from hearth-chat-core's release build.
+
+ -- Silver Linings LLC <hearth@silverliningsllc.com>  @DATE@
