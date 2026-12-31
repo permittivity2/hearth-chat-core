@@ -527,7 +527,10 @@ fn sync_now(cx: &Cx, st: &mut State, no_commit: bool) -> R<usize> {
         // a hostile relay must not make this client decode without bound (the core caps each item too)
         let total: usize = items.iter().map(|it| it["body"].as_str().map(|b| b.len() / 4 * 3).unwrap_or(0)).sum();
         if total > hearth_chat_core::MAX_PAGE_BYTES {
-            return Err(Fail(FAIL, format!("the relay answered a page of about {total} bytes, over the {} a client takes", hearth_chat_core::MAX_PAGE_BYTES)));
+            return Err(Fail(
+                FAIL,
+                format!("the relay answered a page of about {total} bytes, over the {} a client takes", hearth_chat_core::MAX_PAGE_BYTES),
+            ));
         }
         let mut touched: Vec<Vec<u8>> = vec![];
         let mut results = vec![];
@@ -713,7 +716,11 @@ fn flush_outbox(cx: &Cx, st: &mut State) -> R<()> {
                 }
                 cx.out.emit(
                     json!({"type": "not-sent", "conversation": g, "what": kind, "status": c, "error": v["error"]}),
-                    Some(format!("[{}] what an interrupted run had saved was refused ({c}): {}", label(st, g), v["error"].as_str().unwrap_or("?"))),
+                    Some(format!(
+                        "[{}] what an interrupted run had saved was refused ({c}): {}",
+                        label(st, g),
+                        v["error"].as_str().unwrap_or("?")
+                    )),
                 );
             }
         }
@@ -1527,7 +1534,10 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             } else if a.has("decline") {
                 st.dev_mut()?.decline_replace(&gid).map_err(s)?;
                 st.save()?;
-                cx.out.emit(json!({"type": "replace-declined", "conversation": g}), Some(format!("[{}] kept this device's own copy", label(st, &g))));
+                cx.out.emit(
+                    json!({"type": "replace-declined", "conversation": g}),
+                    Some(format!("[{}] kept this device's own copy", label(st, &g))),
+                );
             } else {
                 let inviter = p.inviter.as_ref().map(|i| i.to_string()).unwrap_or_default();
                 let with = accounts_of(&p.members);

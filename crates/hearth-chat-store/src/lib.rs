@@ -1039,6 +1039,12 @@ impl<B: Backend> Store<B> {
         self.backend.flush()
     }
 
+    /// The name the cached unlock's session secret is kept under in the [`SessionKeyStore`] (one per store; the
+    /// browser's page keeps the secret itself under it in `sessionStorage`).
+    pub fn session_key_name(&self) -> Result<String> {
+        Ok(self.header()?.session_name())
+    }
+
     /// The store's generation.
     pub fn generation(&self) -> Result<u64> {
         Ok(self.header()?.generation)

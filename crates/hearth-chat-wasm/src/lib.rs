@@ -23,8 +23,8 @@ use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DirectoryEntry, Event, ListUpdate, Outgoing};
 use hearth_chat_store::{
-    search, Context, JournalBackend, KdfParams, LockPolicy, Passcode, PasscodeKind, PendingCreate, PendingUnlock, Rules, Store,
-    UnlockWindow,
+    search, Context, JournalBackend, KdfParams, LockPolicy, MemorySessionKeys, Passcode, PasscodeKind, PendingCreate, PendingUnlock, Rules,
+    SessionKeyStore, Store, UnlockWindow,
 };
 use serde_json::{json, Value};
 
@@ -144,10 +144,16 @@ fn entries(claim_answer: &str) -> Res<Vec<DirectoryEntry>> {
 
 fn event_json(e: &Event) -> Value {
     match e {
-        Event::Joined { group_id, epoch, members, inviter, request, problems } => json!({
+        Event::Joined { group_id, epoch, members, inviter, request, problems, replaced } => json!({
             "type": "joined", "group_id": gid_text(group_id), "epoch": epoch, "members": ids(members),
             "inviter": inviter.as_ref().map(|i| i.address.clone()), "request": request,
             "problems": problems.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+            // 0.1.2 (fable-1 F4): this device had state of the conversation; `needs_confirmation`: NOTHING was replaced
+            // yet (epoch/members describe the offered copy) -- confirm_replace or decline_replace, the person's choice
+            "replaced": replaced.as_ref().map(|r| json!({
+                "previous_epoch": r.previous_epoch, "previous_members": ids(&r.previous_members),
+                "needs_confirmation": r.needs_confirmation,
+            })),
         }),
         Event::Message { group_id, sender, envelope, epoch } => {
             let (text, to, emoji, name) = match &envelope.body {
@@ -308,8 +314,18 @@ impl ChatClient {
     /// Take in a `chat-changes` / `chat-wait` page: `{"events": [...], "errors": [...], "lists_needed": [...]}`.
     /// Fetch `chat-identity` for each address of `lists_needed`, [`ChatClient::trust_identity`] it, then
     /// [`ChatClient::check_group`].
+    ///
+    /// A page whose bodies are over 4 MiB together is refused whole, an item over 1 MiB is an error of its own (0.1.2).
     pub fn ingest(&mut self, page: &str) -> Res<String> {
+        if page.len() > hearth_chat_core::MAX_PAGE_BYTES / 3 * 4 + 1024 * 1024 {
+            return Err("a chat-changes page over the 4 MiB a client takes".into());
+        }
         let page = parse(page)?;
+        let total: usize =
+            page["items"].as_array().into_iter().flatten().map(|it| it["body"].as_str().map(|b| b.len() / 4 * 3).unwrap_or(0)).sum();
+        if total > hearth_chat_core::MAX_PAGE_BYTES {
+            return Err("a chat-changes page over the 4 MiB a client takes".into());
+        }
         let mut results = vec![];
         let mut errors = vec![];
         for it in page["items"].as_array().cloned().unwrap_or_default() {
@@ -362,18 +378,49 @@ impl ChatClient {
     /// Answers a JSON list of device ids.
     pub fn stale_own_devices(&self, devices_json: &str) -> Res<String> {
         let ids = relay_device_ids(parse(devices_json)?).ok_or("a list of devices")?;
-        Ok(json!(self.dev.stale_own_devices(&ids)).to_string())
+        // 0.1.2: an error without this account's own signed list (never "every other device")
+        Ok(json!(self.dev.stale_own_devices(&ids).map_err(es)?).to_string())
     }
     /// Members of a conversation whose account's current list does not name them (JSON list of {address, device_id}).
     pub fn stale_members(&self, group_id: &str) -> Res<String> {
         Ok(ids(&self.dev.stale_members(&gid_bytes(group_id)?).map_err(es)?).to_string())
     }
-    /// Commit the removal of the stale members: a `chat-commit` body, or "null".
-    pub fn remove_stale(&mut self, group_id: &str) -> Res<String> {
-        Ok(match self.dev.remove_stale(&gid_bytes(group_id)?).map_err(es)? {
+    /// Commit the removal of the stale members: a `chat-commit` body, or "null". A person's action, never a timer.
+    /// 0.1.2: `now_ms` (required) -- each stale member's account list must have been fetched again
+    /// ([`ChatClient::trust_identity`]) within two minutes of it, else an error naming the addresses to fetch first.
+    pub fn remove_stale(&mut self, group_id: &str, now_ms: f64) -> Res<String> {
+        if !(now_ms.is_finite() && now_ms > 0.0) {
+            return Err("remove_stale needs the time (now_ms) since 0.1.2".into());
+        }
+        Ok(match self.dev.remove_stale(&gid_bytes(group_id)?, now_ms as u64).map_err(es)? {
             Some(o) => outgoing_commit(&o).to_string(),
             None => "null".into(),
         })
+    }
+    /// The Welcomes kept aside (0.1.2): each would replace this device's live state of a conversation. JSON list of
+    /// `{"group_id", "epoch", "members", "inviter", "previous_epoch"}`.
+    pub fn pending_replacements(&self) -> String {
+        Value::Array(
+            self.dev
+                .pending_replacements()
+                .iter()
+                .filter_map(|g| self.dev.pending_replacement(g))
+                .map(|p| {
+                    json!({"group_id": gid_text(&p.group_id), "epoch": p.epoch, "members": ids(&p.members),
+                           "inviter": p.inviter.as_ref().map(|i| i.to_string()), "previous_epoch": p.previous_epoch})
+                })
+                .collect(),
+        )
+        .to_string()
+    }
+    /// The person chose the offered copy: the own state is dropped, the kept Welcome joined; answers the `joined`
+    /// event (JSON). Save the client after it.
+    pub fn confirm_replace(&mut self, group_id: &str) -> Res<String> {
+        Ok(event_json(&self.dev.confirm_replace(&gid_bytes(group_id)?).map_err(es)?).to_string())
+    }
+    /// The person kept their own copy: the kept Welcome is dropped.
+    pub fn decline_replace(&mut self, group_id: &str) -> Res<()> {
+        self.dev.decline_replace(&gid_bytes(group_id)?).map_err(es)
     }
     pub fn accept(&mut self, group_id: &str) -> Res<()> {
         self.dev.accept(&gid_bytes(group_id)?).map_err(es)
@@ -410,7 +457,33 @@ impl ChatClient {
 // ---- the encrypted store ----------------------------------------------------------------------------------------------
 
 fn ctx(now_ms: f64, boot: &str) -> Context {
-    Context { now_ms: now_ms as u64, boot_session_id: boot.to_string() }
+    // the browser has no clock nobody can set: the delays run on the wall clock, from the latest time the store saw
+    Context { now_ms: now_ms as u64, boot_session_id: boot.to_string(), mono_ms: None }
+}
+
+/// The challenge whose answer by the device key (HMAC, WebCrypto) keys the store's lock counters (0.1.2): one per
+/// device, the same every time. Ask the key once per page load and hand the answer to
+/// [`ChatStore::set_counter_key`] before creating, unlocking or resuming.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn counter_challenge() -> Vec<u8> {
+    hearth_chat_store::counter_challenge().to_vec()
+}
+
+/// The cached unlock's session secret, held by the wrapper so the page can keep it in `sessionStorage` (a closed
+/// browser forgets it: the restart rule) -- never in the IndexedDB records.
+#[derive(Default, Clone)]
+struct PageSessionKeys(std::sync::Arc<MemorySessionKeys>);
+
+impl SessionKeyStore for PageSessionKeys {
+    fn put(&self, name: &str, secret: &[u8; 32], ttl_ms: u64) -> hearth_chat_store::Result<()> {
+        self.0.put(name, secret, ttl_ms)
+    }
+    fn get(&self, name: &str) -> hearth_chat_store::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
+        self.0.get(name)
+    }
+    fn remove(&self, name: &str) -> hearth_chat_store::Result<()> {
+        self.0.remove(name)
+    }
 }
 fn passcode(kind: &str, text: &str) -> Res<Passcode> {
     let k = PasscodeKind::parse(kind).ok_or("the passcode kind is pin, passphrase or animals")?;
@@ -431,6 +504,9 @@ pub struct ChatStore {
     /// a passcode change in progress: the new passcode (until the old one is checked), then its pending wrap
     change_new: Option<Passcode>,
     pending_rewrap: Option<PendingCreate>,
+    /// The device key's answer to [`counter_challenge`] ([`ChatStore::set_counter_key`]).
+    counter_key: Option<[u8; 32]>,
+    sessions: PageSessionKeys,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -443,27 +519,48 @@ impl ChatStore {
             recs.push((r[0].as_str().ok_or("a record's name")?.to_string(), unb64(&r[1], "a record")?));
         }
         let backend = JournalBackend::load(recs);
-        if Store::exists(&backend).map_err(es)? {
-            Ok(ChatStore {
-                store: Some(Store::open(backend).map_err(es)?),
-                fresh: None,
-                pending_create: None,
-                pending_unlock: None,
-                session_salt: None,
-                change_new: None,
-                pending_rewrap: None,
-            })
+        let sessions = PageSessionKeys::default();
+        let (store, fresh) = if Store::exists(&backend).map_err(es)? {
+            let mut s = Store::open(backend).map_err(es)?;
+            s.set_session_keys(Box::new(sessions.clone()));
+            (Some(s), None)
         } else {
-            Ok(ChatStore {
-                store: None,
-                fresh: Some(backend),
-                pending_create: None,
-                pending_unlock: None,
-                session_salt: None,
-                change_new: None,
-                pending_rewrap: None,
-            })
+            (None, Some(backend))
+        };
+        Ok(ChatStore {
+            store,
+            fresh,
+            pending_create: None,
+            pending_unlock: None,
+            session_salt: None,
+            change_new: None,
+            pending_rewrap: None,
+            counter_key: None,
+            sessions,
+        })
+    }
+    /// The device key's answer to [`counter_challenge`] (0.1.2): call it right after [`ChatStore::load`], before
+    /// `finish_create`, `begin_unlock` or `resume_challenge`. Checks the lock counters against their MAC (an edited
+    /// counter is "tampered with": the longest delay is armed).
+    pub fn set_counter_key(&mut self, mixed: &[u8], now_ms: f64, boot: &str) -> Res<()> {
+        let m = mixed32(mixed)?;
+        self.counter_key = Some(m);
+        match self.store.as_mut() {
+            Some(s) => s.set_counter_key(&m, &ctx(now_ms, boot)).map_err(es),
+            None => Ok(()),
         }
+    }
+    /// After `cache_unlock` (daily / weekly): the session secret the page keeps in `sessionStorage` -- never in
+    /// IndexedDB -- and hands back with [`ChatStore::set_session_secret`] after a reload, before `resume_challenge`.
+    /// Without it, a reload needs the passcode. `undefined` when there is none.
+    pub fn session_secret(&mut self) -> Res<Option<Vec<u8>>> {
+        let name = self.s()?.session_key_name().map_err(es)?;
+        Ok(self.sessions.get(&name).map_err(es)?.map(|k| k.to_vec()))
+    }
+    pub fn set_session_secret(&mut self, secret: &[u8]) -> Res<()> {
+        let a: [u8; 32] = secret.try_into().map_err(|_| "a session secret is 32 bytes".to_string())?;
+        let name = self.s()?.session_key_name().map_err(es)?;
+        self.sessions.put(&name, &a, 0).map_err(es)
     }
     pub fn exists(&self) -> bool {
         self.store.is_some()
@@ -483,8 +580,11 @@ impl ChatStore {
     }
     pub fn finish_create(&mut self, mixed: &[u8], now_ms: f64, boot: &str) -> Res<()> {
         let p = self.pending_create.take().ok_or("begin_create first")?;
+        let ck = self.counter_key.ok_or("set_counter_key(HMAC(device key, counter_challenge())) first (0.1.2)")?;
         let backend = self.fresh.take().ok_or("a store exists already")?;
-        self.store = Some(Store::finish_create(backend, p, &mixed32(mixed)?, &ctx(now_ms, boot)).map_err(es)?);
+        let mut s = Store::finish_create(backend, p, &mixed32(mixed)?, &ck, &ctx(now_ms, boot)).map_err(es)?;
+        s.set_session_keys(Box::new(self.sessions.clone()));
+        self.store = Some(s);
         Ok(())
     }
     pub fn begin_unlock(&mut self, kind: &str, text: &str, now_ms: f64, boot: &str) -> Res<Vec<u8>> {
@@ -571,6 +671,7 @@ impl ChatStore {
         Ok(json!({
             "locked": st.locked, "kind": st.kind.as_str(), "window": st.window.as_str(), "wipe_after": st.wipe_after,
             "failed": st.failed, "retry_in_ms": st.retry_in_ms, "resumable": st.resumable,
+            "counters_verified": st.counters_verified, "generation": st.generation,
         })
         .to_string())
     }
@@ -596,7 +697,14 @@ impl ChatStore {
         Ok(Value::Array(r.iter().map(|k| Value::String(String::from_utf8_lossy(k).into())).collect()).to_string())
     }
     /// The changes to write to IndexedDB: `{"cleared": bool, "changes": [[name, base64 | null], ...]}`.
+    /// Unlocked, the records written since the last call are flushed first (0.1.2: the header's generation and record
+    /// digest go with them, so the records and the header in IndexedDB always describe each other).
     pub fn take_changes(&mut self) -> String {
+        if let Some(s) = self.store.as_mut() {
+            if !s.is_locked() {
+                let _ = s.flush();
+            }
+        }
         let (cleared, changes) = match (self.store.as_mut(), self.fresh.as_mut()) {
             (Some(s), _) => s.backend_mut().take_changes(),
             (None, Some(f)) => f.take_changes(),
@@ -654,6 +762,8 @@ mod tests {
         let dev = hearth_chat_store::SecretBytes::new([4; 32]);
         use hearth_chat_store::DeviceSecret;
         let mut s = ChatStore::load("[]").unwrap();
+        let ck = dev.mix(&counter_challenge().try_into().unwrap()).unwrap();
+        s.set_counter_key(&ck, 10.0, "boot").unwrap();
         let ch = s.begin_create("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", "daily", 0).unwrap();
         s.finish_create(&dev.mix(&ch.try_into().unwrap()).unwrap(), 10.0, "boot").unwrap();
         s.save_client(&b).unwrap();
@@ -662,6 +772,12 @@ mod tests {
         let recs: Vec<Value> = changes["changes"].as_array().unwrap().iter().filter(|c| !c[1].is_null()).cloned().collect();
         let mut s2 = ChatStore::load(&Value::Array(recs).to_string()).unwrap();
         assert!(s2.is_locked());
+        assert!(
+            s2.begin_unlock("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", 20.0, "boot").is_err(),
+            "no counter key yet"
+        );
+        s2.set_counter_key(&ck, 20.0, "boot").unwrap();
+        assert_eq!(parse(&s2.status(20.0, "boot").unwrap()).unwrap()["counters_verified"], true);
         let ch = s2.begin_unlock("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", 20.0, "boot").unwrap();
         s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 20.0, "boot").unwrap();
         let b2 = s2.load_client().unwrap().unwrap();
@@ -697,6 +813,10 @@ mod tests {
         s2.cache_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 50.0, "boot").unwrap();
         s2.lock();
         assert_eq!(parse(&s2.status(60.0, "boot").unwrap()).unwrap()["resumable"], true);
+        // the session secret the page keeps in sessionStorage is in none of the records
+        let secret = s2.session_secret().unwrap().unwrap();
+        let all: Value = parse(&s2.take_changes()).unwrap();
+        assert!(!all.to_string().contains(&b64(&secret)), "the session secret is not in the records");
         s2.lock_hard().unwrap();
         assert_eq!(parse(&s2.status(60.0, "boot").unwrap()).unwrap()["resumable"], false, "lock_hard forgets the cached unlock");
         assert!(s2.resume_challenge(60.0, "boot").is_err());

@@ -144,7 +144,10 @@ impl ChatStore {
                 s.set_counter_key(&k, ctx)?;
                 if let Some(f) = hearth_chat_store::DeviceSecret::floor(&secret)? {
                     if s.generation()? < f {
-                        return Err(hearth_chat_store::StoreError::Tampered("the store file is older than the one this device last wrote".into()).into());
+                        return Err(hearth_chat_store::StoreError::Tampered(
+                            "the store file is older than the one this device last wrote".into(),
+                        )
+                        .into());
                     }
                 }
                 Ok(())
@@ -183,14 +186,7 @@ impl ChatStore {
             } else {
                 st.fresh = Some(backend);
             }
-            Ok(Arc::new(ChatStore {
-                path,
-                secret,
-                boot,
-                sessions: Mutex::new(None),
-                floor: Mutex::new(None),
-                state: Mutex::new(st),
-            }))
+            Ok(Arc::new(ChatStore { path, secret, boot, sessions: Mutex::new(None), floor: Mutex::new(None), state: Mutex::new(st) }))
         })
     }
 
@@ -280,7 +276,15 @@ impl ChatStore {
         let p = passcode.into_store()?;
         self.with(|st| {
             let backend = st.fresh.take().ok_or(ChatError::StoreExists)?;
-            let r = Store::create_with(backend, &p, &self.secret()?, KdfParams::DEFAULT, policy(window, wipe_after), &ctx, self.session_keys()?);
+            let r = Store::create_with(
+                backend,
+                &p,
+                &self.secret()?,
+                KdfParams::DEFAULT,
+                policy(window, wipe_after),
+                &ctx,
+                self.session_keys()?,
+            );
             match r {
                 Ok(s) => {
                     st.store = Some(s);
@@ -314,7 +318,9 @@ impl ChatStore {
             let backend = st.fresh.take().ok_or(ChatError::StoreExists)?;
             let ck = match st.counter_key.clone() {
                 Some(k) => k,
-                None => zeroize::Zeroizing::new(hearth_chat_store::DeviceSecret::mix(&self.secret()?, &hearth_chat_store::counter_challenge())?),
+                None => {
+                    zeroize::Zeroizing::new(hearth_chat_store::DeviceSecret::mix(&self.secret()?, &hearth_chat_store::counter_challenge())?)
+                }
             };
             match Store::finish_create(backend, p, &mixed32(&mixed)?, &ck, &ctx) {
                 Ok(mut s) => {

@@ -30,6 +30,9 @@ async function device(address, passcode) {
   check(key.extractable === false, `${address}: the device key is not extractable`);
   const mix = async (challenge) => new Uint8Array(await subtle.sign('HMAC', key, challenge));
   const store = w.ChatStore.load('[]');
+  // 0.1.2: the device key's answer to the counter challenge keys the lock counters' MAC (once per page load)
+  const counterKey = await mix(w.counter_challenge());
+  store.set_counter_key(counterKey, now(), BOOT);
   const ch = store.begin_create('animals', passcode, 'every-open', 0);
   store.finish_create(await mix(ch), now(), BOOT);
   const { device_id } = api(address, null, 'POST', '/chat/devices', { label: 'node', kind: 'web' });
@@ -44,7 +47,7 @@ async function device(address, passcode) {
     for (const [n, v] of changes) { if (v === null) idb.delete(n); else idb.set(n, v); }
   };
   persist();
-  return { address, device_id, client, store, mix, idb, persist, passcode, read: [] };
+  return { address, device_id, client, store, mix, counterKey, idb, persist, passcode, read: [] };
 }
 
 function trust(d, addresses) {
@@ -100,6 +103,8 @@ check(JSON.parse(bob.store.search('hello')).length === 1, 'bob\'s search index f
 const records = JSON.stringify([...bob.idb]);
 const store2 = w.ChatStore.load(records);
 check(store2.is_locked(), 'reloaded: the store is locked');
+store2.set_counter_key(bob.counterKey, now(), BOOT);
+check(JSON.parse(store2.status(now(), BOOT)).counters_verified === true, 'the lock counters are checked against their MAC (0.1.2)');
 let threw = false;
 try { const ch = store2.begin_unlock('animals', 'dog cat gerbil hamster monkey elephant giraffe penguin badger', now(), BOOT); store2.finish_unlock(await bob.mix(ch), now(), BOOT); } catch { threw = true; }
 check(threw, 'a wrong passcode does not open it');
@@ -136,7 +141,8 @@ const ac = JSON.parse(ann.client.add(gid, JSON.stringify(claim2)));
 api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/commits`, ac);
 ann.client.commit_accepted(gid);
 r = sync(bob2);
-check(r.errors.length === 0 && r.events.some((e) => e.type === 'joined' && e.group_id === gid), 'bob is welcomed back into the same conversation');
+check(r.errors.length === 0 && r.events.some((e) => e.type === 'joined' && e.group_id === gid && e.replaced?.needs_confirmation === false),
+  'bob is welcomed back into the same conversation (his state was inactive: replaced at once)');
 const s5 = JSON.parse(ann.client.send_text(gid, 'welcome back', undefined, now()));
 api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/messages`, s5);
 const s6 = JSON.parse(bob2.client.send_text(gid, 'glad to be back', undefined, now()));
@@ -158,6 +164,24 @@ store2.cache_unlock(await bob.mix(store2.session_challenge(now(), BOOT)), now(),
 check(store2.load_client().device_id() === bob.device_id, 'the new passcode opens it, the data kept');
 store2.lock();
 check(JSON.parse(store2.status(now(), BOOT)).resumable === true, 'daily: a reopen in this session may resume');
+// 0.1.2 (fable-1 F1): a reload resumes only with the session secret the page kept in sessionStorage; the IndexedDB
+// records and the device key alone do not (they are what a copy of the browser profile holds)
+const sessionSecret = store2.session_secret();
+const persisted = JSON.parse(store2.take_changes());
+for (const [n, v] of persisted.changes) { if (v === null) bob.idb.delete(n); else bob.idb.set(n, v); }
+const b64s = btoa(String.fromCharCode(...sessionSecret));
+check(![...bob.idb].some(([, v]) => v === b64s || atob(v).includes(atob(b64s))), 'the session secret is in none of the IndexedDB records');
+const store3 = w.ChatStore.load(JSON.stringify([...bob.idb]));
+store3.set_counter_key(bob.counterKey, now(), BOOT);
+check(JSON.parse(store3.status(now(), BOOT)).resumable === false, 'reloaded without the session secret: nothing to resume');
+let noResume = false;
+try { store3.finish_resume(await bob.mix(store3.resume_challenge(now(), BOOT)), now(), BOOT); } catch { noResume = true; }
+check(noResume, 'the records and the device key alone do not open it inside the window');
+const store4 = w.ChatStore.load(JSON.stringify([...bob.idb]));
+store4.set_counter_key(bob.counterKey, now(), BOOT);
+store4.set_session_secret(sessionSecret);
+store4.finish_resume(await bob.mix(store4.resume_challenge(now(), BOOT)), now(), BOOT);
+check(!store4.is_locked() && store4.load_client().device_id() === bob.device_id, 'with the page\'s session secret the reload resumes');
 store2.lock_hard();
 check(JSON.parse(store2.status(now(), BOOT)).resumable === false, 'lock_hard: a reload needs the passcode again');
 

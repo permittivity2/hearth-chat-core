@@ -63,7 +63,14 @@ fn kernel_put(name: &str, secret: &[u8; 32], ttl_ms: u64) -> bool {
     let desc = description(name);
     // SAFETY: add_key(type, description, payload, plen, keyring): the payload is 32 readable bytes
     let serial = unsafe {
-        libc::syscall(libc::SYS_add_key, ty.as_ptr(), desc.as_ptr(), secret.as_ptr() as *const libc::c_void, 32usize, KEY_SPEC_PROCESS_KEYRING)
+        libc::syscall(
+            libc::SYS_add_key,
+            ty.as_ptr(),
+            desc.as_ptr(),
+            secret.as_ptr() as *const libc::c_void,
+            32usize,
+            KEY_SPEC_PROCESS_KEYRING,
+        )
     };
     if serial <= 0 {
         return false;

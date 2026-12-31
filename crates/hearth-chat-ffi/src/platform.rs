@@ -98,7 +98,9 @@ pub(crate) struct ForeignSessionKeys(pub Arc<dyn SessionKeys>);
 
 impl hearth_chat_store::SessionKeyStore for ForeignSessionKeys {
     fn put(&self, name: &str, secret: &[u8; 32], ttl_ms: u64) -> hearth_chat_store::Result<()> {
-        self.0.put(name.into(), secret.to_vec(), ttl_ms).map_err(|e| hearth_chat_store::StoreError::DeviceSecret(format!("the session keys: {e}")))
+        self.0
+            .put(name.into(), secret.to_vec(), ttl_ms)
+            .map_err(|e| hearth_chat_store::StoreError::DeviceSecret(format!("the session keys: {e}")))
     }
     fn get(&self, name: &str) -> hearth_chat_store::Result<Option<zeroize::Zeroizing<[u8; 32]>>> {
         let v = self.0.get(name.into()).map_err(|e| hearth_chat_store::StoreError::DeviceSecret(format!("the session keys: {e}")))?;

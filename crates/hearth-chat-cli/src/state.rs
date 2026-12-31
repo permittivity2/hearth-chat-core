@@ -25,8 +25,8 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use hearth_chat_core::Device;
 use crate::keyring::KernelKeyring;
+use hearth_chat_core::Device;
 use hearth_chat_store::{Context, FileBackend, FileDeviceSecret, KdfParams, LockPolicy, Passcode, Store, StoreError};
 use serde_json::{json, Value};
 

@@ -351,6 +351,9 @@ fn the_0_1_2_store_surfaces() {
     assert!(ann.pending_replacements().unwrap().is_empty());
     assert!(ann.stale_own_devices(r#"["ann-device-000000000000","ann-old-0000000000000000"]"#.into()).is_ok());
     let fresh = ChatClient::new("ann@example.com".into(), "ann-tablet-0000000000000".into()).unwrap();
-    assert!(fresh.stale_own_devices(r#"["ann-device-000000000000"]"#.into()).is_err(), "no own list, no identity key: an error, never every device");
+    assert!(
+        fresh.stale_own_devices(r#"["ann-device-000000000000"]"#.into()).is_err(),
+        "no own list, no identity key: an error, never every device"
+    );
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
