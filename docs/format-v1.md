@@ -352,7 +352,7 @@ MUST NOT send it to the server.
 
 ## 12. The store on the device (revision M1)
 
-Gardner's requirement of 2026-12-30: everything a client keeps -- messages, conversation state, keys, the search index,
+The project's requirement (2026-12-30): everything a client keeps -- messages, conversation state, keys, the search index,
 caches -- is encrypted **by the app itself**, in addition to whatever the device's system does. The reference is
 `hearth-chat-store`; any implementation MUST produce stores it can open.
 

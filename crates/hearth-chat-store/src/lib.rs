@@ -1,4 +1,4 @@
-//! hearth-chat-store: Hearth Chat's encrypted store on the device (plan 3.1; Gardner's hard requirements of
+//! hearth-chat-store: Hearth Chat's encrypted store on the device (plan 3.1; the project's hard requirements of
 //! 2026-12-30: messages encrypted at rest on each device by the app's own encryption, separate from and in addition to
 //! the device's; an app lock with its own unlock window; the restart rule; delays and an optional wipe).
 //!

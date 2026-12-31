@@ -1,4 +1,4 @@
-//! The store's promises, each a test (Gardner's hard requirements of 2026-12-30): a copied store is unreadable without
+//! The store's promises, each a test (the project's hard requirements of 2026-12-30): a copied store is unreadable without
 //! the passcode AND the device; wrong passcodes count, wait, and (when asked) wipe; a cached unlock never survives a
 //! restart and never outlives its window; nothing of a message, a conversation or a word appears in the store's bytes.
 

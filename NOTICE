@@ -1,0 +1,68 @@
+hearth-chat-core
+Copyright (c) 2026 Silver Linings LLC
+
+This project is licensed under the Apache License, Version 2.0 (LICENSE-APACHE) or the MIT license (LICENSE-MIT),
+at your option. Unless you state otherwise, any contribution you submit for inclusion is dual licensed in the same
+way, without any additional terms or conditions.
+
+Source: https://github.com/permittivity2/hearth-chat-core
+
+-----------------------------------------------------------------------------------------------------------------------
+Third-party software
+-----------------------------------------------------------------------------------------------------------------------
+
+The released artefacts (the hearth-chat Debian package, the Android .aar, the iOS XCFramework and Swift package, and
+the WebAssembly build) statically link Rust crates from crates.io, each under its own licence. Cargo.lock pins every
+one; `cargo deny check licenses` (deny.toml) gates them in CI. As of 0.1.2, the 254 crates that the workspace links or
+builds with (normal and build dependencies, every shipped target) are under these licences:
+
+  MIT OR Apache-2.0 (in its several spellings)    163
+  Apache-2.0                                       32
+  Unicode-3.0                                      18
+  MIT                                              14
+  MPL-2.0                                          10  (see below)
+  BSD-3-Clause                                      5
+  Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT 3
+  ISC                                               3
+  BSD-2-Clause OR Apache-2.0 OR MIT                 2
+  CDLA-Permissive-2.0                               2
+  Unlicense OR MIT                                  2
+  Apache-2.0 OR ISC OR MIT                          1
+  MIT OR Apache-2.0 OR BSD-1-Clause                 1
+  (MIT OR Apache-2.0) AND Unicode-3.0               1
+  Apache-2.0 AND ISC                                1
+  MIT OR Apache-2.0 OR LGPL-2.1-or-later            1  (r-efi; used under MIT OR Apache-2.0)
+
+For the exact list: `cargo deny list` or `cargo metadata` over this repository at the release's tag.
+
+MPL-2.0 libraries, used unmodified as separate libraries
+---------------------------------------------------------
+
+The Mozilla Public License 2.0 is a file-level copyleft: it applies to the files of those libraries only, binds
+nothing else in this project or in the applications that link it, and requires that the source of those files stays
+available. None of them is modified here. They are the only exceptions in deny.toml's licence allow-list.
+
+  hpke-rs, hpke-rs-crypto, hpke-rs-rust-crypto 0.8.x (Cryspen)
+      HPKE (RFC 9180), used by OpenMLS's crypto provider (openmls_rust_crypto). (hpke-rs-libcrux, also MPL-2.0, is
+      in cargo's resolved graph but not in the graph cargo deny checks for the shipped targets and features.)
+      Source: https://crates.io/crates/hpke-rs and https://github.com/cryspen/hpke-rs
+
+  uniffi, uniffi_core, uniffi_macros, uniffi_internal_macros, uniffi_meta, uniffi_pipeline 0.33.0 (Mozilla)
+      The runtime and procedural macros of the Kotlin/Swift bindings (hearth-chat-ffi only: the .aar and the
+      XCFramework). Source: https://crates.io/crates/uniffi and https://github.com/mozilla/uniffi-rs
+
+  The binding generator (uniffi_bindgen, MPL-2.0) is a build tool with its own workspace in tools/uniffi-bindgen; it
+  is never shipped. The Kotlin and Swift files it generates (hearth_chat.kt, HearthChat.swift and the FFI header)
+  contain UniFFI's template code, which stays under MPL-2.0 at the file level. Their source is shipped beside the
+  binaries in every release:
+      Android: hearth-chat-core-<version>-sources.jar (and the classes inside the .aar)
+      iOS:     HearthChat-swiftpm-<version>.zip (the Swift package's Sources/ directory)
+  and can be regenerated from this repository with tools/build-bindings.sh.
+
+  The MPL-2.0 text: https://www.mozilla.org/MPL/2.0/
+
+Other notices
+-------------
+
+  OpenMLS (MIT): https://github.com/openmls/openmls
+  JNA (Apache-2.0 OR LGPL-2.1), a separate runtime dependency of the Android .aar (net.java.dev.jna:jna), not bundled.

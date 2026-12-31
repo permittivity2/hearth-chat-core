@@ -39,7 +39,7 @@ use state::{now_ms, DirLock, State};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Gardner's alpha notice (2026-12-31): the same sentence as the web client's and hearth-cli's, word for word.
+/// The alpha notice (2026-12-31): the same sentence as the web client's and hearth-cli's, word for word.
 pub const ALPHA_NOTICE: &str =
     "Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice.";
 

@@ -232,7 +232,7 @@ pub fn alpha_link() -> String {
     ALPHA_LINK.to_string()
 }
 
-/// Gardner, 2026-12-31: one constant, reused verbatim by the web client and both apps.
+/// The alpha notice (2026-12-31): one constant, reused verbatim by the web client and both apps.
 pub const ALPHA_NOTICE: &str =
     "Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice.";
 pub const ALPHA_LINK: &str = "What does alpha mean?";

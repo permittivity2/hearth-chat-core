@@ -26,8 +26,8 @@ allow = [
 ]
 confidence-threshold = 0.9
 # The one exception, by name: Cryspen's HPKE crates under openmls_rust_crypto are MPL-2.0 (file-level copyleft: changes
-# to those files must be published; it binds nothing else and fits the App Store, Apache and AGPL apps alike). DECIDE
-# for Gardner (the plan's allow-list has no MPL): keep this exception, or move to another crypto provider.
+# to those files must be published; it binds nothing else and fits the App Store, Apache and AGPL apps alike). An open decision
+# for the maintainer (the plan's allow-list has no MPL): keep this exception, or move to another crypto provider.
 exceptions = [
     { name = "hpke-rs", allow = ["MPL-2.0"] },
     { name = "hpke-rs-crypto", allow = ["MPL-2.0"] },
@@ -37,7 +37,7 @@ exceptions = [
     # to own). The generated Kotlin/Swift carry UniFFI's template code and are shipped as source inside the .aar's
     # sources jar and the Swift package, which keeps the MPL's "source available" condition. Only the runtime and its
     # proc-macros are here; the generator (uniffi_bindgen) is a build tool in tools/uniffi-bindgen, never shipped.
-    # DECIDE for Gardner beside hpke-rs.
+    # The same open decision for the maintainer as hpke-rs.
     { name = "uniffi", allow = ["MPL-2.0"] },
     { name = "uniffi_core", allow = ["MPL-2.0"] },
     { name = "uniffi_macros", allow = ["MPL-2.0"] },

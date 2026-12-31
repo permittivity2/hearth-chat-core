@@ -1,4 +1,4 @@
-//! The Hearth passcode (format v1 revision M1, "The store on the device"; Gardner's requirements of 2026-12-30).
+//! The Hearth passcode (format v1 revision M1, "The store on the device"; the project's requirements of 2026-12-30).
 //!
 //! Three kinds, all just strings to the store once made canonical:
 //! - a **PIN**: digits only, at least [`Rules::min_pin_digits`] (6);
@@ -97,7 +97,7 @@ impl Rules {
         Rules { min_pin_digits: 6, min_passphrase_chars: 12, min_animals: 7, max_animals: 10 }
     }
     /// The browser: its device secret is a non-extractable WebCrypto key, weaker than a phone's hardware, so the
-    /// animal grid asks for at least 9 picks there (Gardner: "higher minimum on the web").
+    /// animal grid asks for at least 9 picks there (the project's rule: a higher minimum on the web).
     pub const fn web() -> Self {
         Rules { min_pin_digits: 6, min_passphrase_chars: 12, min_animals: 9, max_animals: 10 }
     }
