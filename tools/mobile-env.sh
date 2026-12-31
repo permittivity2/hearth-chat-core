@@ -69,8 +69,9 @@ write_env() {
   mkdir -p "$HT"
   cat >"$HT/env.sh" <<EOF
 # written by hearth-chat-core tools/mobile-env.sh
-export RUSTUP_HOME="$HT/rustup" CARGO_HOME="$HT/cargo"
-export PATH="$HT/cargo/bin:$HT/kotlinc/bin:$HT/node/bin:\$PATH"
+# the Rust of this script only where it installed one (a CI runner keeps its own rustup)
+if [ -x "$HT/cargo/bin/cargo" ]; then export RUSTUP_HOME="$HT/rustup" CARGO_HOME="$HT/cargo" PATH="$HT/cargo/bin:\$PATH"; fi
+export PATH="$HT/kotlinc/bin:$HT/node/bin:\$PATH"
 export HEARTH_JNA_JAR="$HT/jna/jna-$JNA_VERSION.jar"
 [ -d "\${ANDROID_HOME:-\$HOME/Android/Sdk}/ndk/$NDK_VERSION" ] && export ANDROID_NDK_HOME="\${ANDROID_HOME:-\$HOME/Android/Sdk}/ndk/$NDK_VERSION"
 true
