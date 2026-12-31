@@ -146,6 +146,14 @@ posts, in clear for the server, `added_devices` and `removed_devices` (device id
   old epoch with 409) and the leaver proposes again. Only removals are proposed in format v1: a proposal of another
   kind is ignored, not kept.
 - A removed device receives the commit that removed it (so it learns it), and nothing after it.
+- **Added back (revision M1, 2026-12-31):** a device that was removed from (or left) a conversation keeps its old,
+  inactive state until it forgets it. A later Welcome into the **same group id** replaces that state when the
+  Welcome's epoch is later than the old state's; a Welcome into a conversation the device is still an active member
+  of, or one not later than its old state, is refused.
+- **A failed join changes nothing:** OpenMLS deletes the key package it used before a join can still fail (a refused
+  Welcome, a replaced state, too many people). The reference core puts the device's storage back as it was on any
+  failed join, so the key package stays usable and a correct Welcome (for example the same one, after the removal it
+  was reordered before) still joins.
 - **Size (revision M1):** a conversation holds at most **50 accounts** (every device of each is a member). A client
   MUST NOT make a conversation or a commit that exceeds it, and MUST refuse (not merge) another member's commit that
   does.
@@ -262,7 +270,8 @@ The abilities are hearthd's (`docs/chat.md`, `docs/api.md` in the hearth repo); 
 The reference core saves a device as one CBOR record (`Device::save`): its credential identity, its signature public
 key, its conversations' ids and OpenMLS's storage entries, private keys included, and (revision M1, optional fields an
 M0 state lacks) `info` (per conversation: name, request flag, inviter), `trust` (section 8.2) and `account` (the
-identity key and list, on a device that holds it). A platform MUST keep it in the encrypted store of section 12 and
+identity key and list, on a device that holds it). The "verified" mark of each account (section 8.2) lives in
+`trust`, so it is saved with the device and needs no store of its own. A platform MUST keep it in the encrypted store of section 12 and
 MUST NOT send it to the server.
 
 ## 12. The store on the device (revision M1)
@@ -319,6 +328,12 @@ refused.
   required. **The first open after a restart of the device always asks for the passcode** (the boot id is inside the
   key derivation, not only compared). The platform's boot session id: Linux `/proc/sys/kernel/random/boot_id`, Android
   `Settings.Global.BOOT_COUNT`, iOS the kernel boot time, the browser an id in the leading tab's `sessionStorage`.
+
+- **Changing the passcode** keeps the data key (nothing is re-encrypted): the old passcode unlocks, then a new salt
+  and the new passcode wrap the same data key; the cached unlock goes. The browser does it in three calls around its
+  two WebCrypto signatures (`begin_change_passcode`, `continue_change_passcode`, `finish_change_passcode`).
+- **Lock hard** = lock and delete the cached unlock: the next open, a reload in the same boot session included, needs
+  the passcode. A change of the window (`set_policy`) also drops the cached unlock.
 
 ### 12.5 Passcodes
 

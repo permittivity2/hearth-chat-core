@@ -889,14 +889,35 @@ impl<B: Backend> Store<B> {
     ) -> Result<()> {
         kdf.check()?;
         self.unlock(old, secret, ctx)?;
-        let data = Zeroizing::new(*self.keys.data()?);
+        let p = self.begin_rewrap(new, kdf)?;
+        let mixed = Zeroizing::new(secret.mix(&p.challenge)?);
+        self.finish_rewrap(p, &mixed)
+    }
+
+    /// The new-passcode half of a passcode change for a device secret that answers asynchronously (the browser): the
+    /// store must be unlocked -- by the OLD passcode, just now ([`Store::begin_unlock`] / [`Store::finish_unlock`]) --
+    /// then this stretches the new one and answers the challenge for the device secret; [`Store::finish_rewrap`]
+    /// takes the answer. The data key stays (nothing is re-encrypted).
+    pub fn begin_rewrap(&self, new: &Passcode, kdf: KdfParams) -> Result<PendingCreate> {
+        self.keys.data()?;
+        kdf.check()?;
+        let policy = self.header()?.policy;
         let salt: [u8; 16] = random_array()?;
-        let wrapped = wrap_with(new, secret, &kdf, &salt, &data)?;
+        let stretched = argon2id(new.bytes(), &salt, &kdf)?;
+        let challenge = challenge_of(&stretched);
+        Ok(PendingCreate { kind: new.kind(), kdf, policy, salt, stretched, challenge })
+    }
+
+    /// The second half of a passcode change: a new salt, the data key wrapped anew, the cached unlock dropped.
+    pub fn finish_rewrap(&mut self, p: PendingCreate, mixed: &[u8; 32]) -> Result<()> {
+        let data = Zeroizing::new(*self.keys.data()?);
+        let wrap = wrap_key(&p.salt, &p.stretched, mixed);
+        let wrapped = seal(&wrap, &wrap_aad(p.kind), &data[..])?;
         let mac_key = *self.keys.mac()?;
         let h = self.header_mut()?;
-        h.kind = new.kind();
-        h.kdf = kdf;
-        h.salt = salt;
+        h.kind = p.kind;
+        h.kdf = p.kdf;
+        h.salt = p.salt;
         h.wrapped = wrapped;
         h.session = None;
         h.mac = hmac32(&mac_key, &[&h.settings_bytes()]);
@@ -1037,13 +1058,6 @@ fn wrap_key(salt: &[u8; 16], stretched: &[u8; 32], mixed: &[u8; 32]) -> Zeroizin
     ikm[..32].copy_from_slice(stretched);
     ikm[32..].copy_from_slice(mixed);
     hkdf32(salt, &ikm[..], b"hearth-chat-store v1 wrap")
-}
-
-fn wrap_with(passcode: &Passcode, secret: &dyn DeviceSecret, kdf: &KdfParams, salt: &[u8; 16], data: &[u8; 32]) -> Result<Vec<u8>> {
-    let stretched = argon2id(passcode.bytes(), salt, kdf)?;
-    let mixed = Zeroizing::new(secret.mix(&challenge_of(&stretched))?);
-    let wrap = wrap_key(salt, &stretched, &mixed);
-    seal(&wrap, &wrap_aad(passcode.kind()), data)
 }
 
 fn session_key(salt: &[u8; 16], boot: &str, mixed: &[u8; 32]) -> Zeroizing<[u8; 32]> {

@@ -8,9 +8,12 @@
 //! needs no TLS stack and no async.
 //!
 //! - [`ChatClient`]: one device (MLS state, identity key, trust store): create/add/remove/leave, send, ingest a
-//!   `chat-changes` page, check members against signed device lists, safety numbers, requests, names.
+//!   `chat-changes` page (a Welcome back into a conversation the device was removed from replaces the old state),
+//!   check members against signed device lists, safety numbers and the verified mark (`set_verified`, `is_verified`,
+//!   `trust_info`: kept in the client's state), requests, names.
 //! - [`ChatStore`]: the encrypted store over a journal (IndexedDB bridge): create/unlock/resume in two steps around
-//!   the WebCrypto call, lock, put/get/list, the search index.
+//!   the WebCrypto call, `set_policy`, the passcode change in three steps, `lock` and `lock_hard`, put/get/list, the
+//!   search index.
 //! - [`core_version`], [`self_test`]: what the page checks before it trusts the module.
 
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -340,6 +343,26 @@ impl ChatClient {
     pub fn forget(&mut self, group_id: &str) -> Res<()> {
         self.dev.forget(&gid_bytes(group_id)?).map_err(es)
     }
+    /// Mark an account verified (the person compared the safety number) or not. Kept in the client's state (the trust
+    /// store), so it is saved with [`ChatStore::save_client`]; a change of the account's identity key drops it.
+    pub fn set_verified(&mut self, address: &str, verified: bool) -> Res<()> {
+        self.dev.trust_mut().set_verified(address, verified).map_err(es)
+    }
+    pub fn is_verified(&self, address: &str) -> bool {
+        self.dev.trust().get(address).map(|k| k.verified).unwrap_or(false)
+    }
+    /// What this device knows of an account: `{"address", "known", "verified", "key_changed", "version", "devices":
+    /// [{"device_id", "label", "kind"}]}` (`known: false` and nothing else when no list was taken in).
+    pub fn trust_info(&self, address: &str) -> String {
+        match self.dev.trust().get(address) {
+            None => json!({"address": address.trim().to_lowercase(), "known": false}).to_string(),
+            Some(k) => json!({
+                "address": k.address, "known": true, "verified": k.verified, "key_changed": k.key_changed, "version": k.list.version,
+                "devices": k.list.devices.iter().map(|d| json!({"device_id": d.id, "label": d.label, "kind": d.kind})).collect::<Vec<_>>(),
+            })
+            .to_string(),
+        }
+    }
     /// The 60-digit safety number with an address, as twelve groups of five.
     pub fn safety_number(&self, address: &str) -> Res<String> {
         Ok(hearth_chat_core::format::safety::display(&self.dev.safety_number(address).map_err(es)?))
@@ -367,6 +390,9 @@ pub struct ChatStore {
     pending_create: Option<PendingCreate>,
     pending_unlock: Option<PendingUnlock>,
     session_salt: Option<[u8; 16]>,
+    /// a passcode change in progress: the new passcode (until the old one is checked), then its pending wrap
+    change_new: Option<Passcode>,
+    pending_rewrap: Option<PendingCreate>,
 }
 
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
@@ -386,9 +412,19 @@ impl ChatStore {
                 pending_create: None,
                 pending_unlock: None,
                 session_salt: None,
+                change_new: None,
+                pending_rewrap: None,
             })
         } else {
-            Ok(ChatStore { store: None, fresh: Some(backend), pending_create: None, pending_unlock: None, session_salt: None })
+            Ok(ChatStore {
+                store: None,
+                fresh: Some(backend),
+                pending_create: None,
+                pending_unlock: None,
+                session_salt: None,
+                change_new: None,
+                pending_rewrap: None,
+            })
         }
     }
     pub fn exists(&self) -> bool {
@@ -445,7 +481,44 @@ impl ChatStore {
         let m = mixed32(mixed)?;
         self.s()?.finish_resume(&m, &ctx(now_ms, boot)).map_err(es)
     }
-    /// Zero the keys in memory.
+    /// Change the window (every-open | daily | weekly) and the wipe (0 = off, else at least 5). The store must be
+    /// unlocked; the cached unlock goes (the next unlock writes one for the new window).
+    pub fn set_policy(&mut self, window: &str, wipe_after: u32) -> Res<()> {
+        let w = UnlockWindow::parse(window).ok_or("the window is every-open, daily or weekly")?;
+        self.s()?.set_policy(LockPolicy { window: w, wipe_after: if wipe_after == 0 { None } else { Some(wipe_after) } }).map_err(es)
+    }
+    /// Change the passcode, in three calls around the two WebCrypto signatures (the store is not rebuilt; the data
+    /// key stays): `ch1 = begin_change_passcode(old_kind, old, new_kind, new, now, boot)`;
+    /// `ch2 = continue_change_passcode(HMAC(key, ch1), now, boot)` (checks the old passcode: a wrong one counts like
+    /// any wrong unlock); `finish_change_passcode(HMAC(key, ch2))`. The cached unlock goes.
+    pub fn begin_change_passcode(&mut self, old_kind: &str, old: &str, new_kind: &str, new: &str, now_ms: f64, boot: &str) -> Res<Vec<u8>> {
+        let newp = passcode(new_kind, new)?;
+        let ch = self.begin_unlock(old_kind, old, now_ms, boot)?;
+        self.change_new = Some(newp);
+        self.pending_rewrap = None;
+        Ok(ch)
+    }
+    pub fn continue_change_passcode(&mut self, mixed_old: &[u8], now_ms: f64, boot: &str) -> Res<Vec<u8>> {
+        let newp = self.change_new.take().ok_or("begin_change_passcode first")?;
+        self.finish_unlock(mixed_old, now_ms, boot)?;
+        let p = self.s()?.begin_rewrap(&newp, KdfParams::DEFAULT).map_err(es)?;
+        let ch = p.challenge().to_vec();
+        self.pending_rewrap = Some(p);
+        Ok(ch)
+    }
+    pub fn finish_change_passcode(&mut self, mixed_new: &[u8]) -> Res<()> {
+        let p = self.pending_rewrap.take().ok_or("continue_change_passcode first")?;
+        let m = mixed32(mixed_new)?;
+        self.s()?.finish_rewrap(p, &m).map_err(es)
+    }
+    /// Lock AND forget the cached unlock: the next open -- a reload in the same session included -- needs the passcode.
+    pub fn lock_hard(&mut self) -> Res<()> {
+        match self.store.as_mut() {
+            Some(s) => s.lock_hard().map_err(es),
+            None => Ok(()),
+        }
+    }
+    /// Zero the keys in memory (the cached unlock, if the window keeps one, stays: see [`ChatStore::lock_hard`]).
     pub fn lock(&mut self) {
         if let Some(s) = self.store.as_mut() {
             s.lock()
@@ -556,5 +629,38 @@ mod tests {
         let b2 = s2.load_client().unwrap().unwrap();
         assert_eq!(b2.device_id(), b.device_id());
         assert_eq!(s2.search("hello").unwrap(), "[\"m1\"]");
+
+        // verified: kept in the client state
+        let mut b3 = b2;
+        assert!(!b3.is_verified("ann@example.com"));
+        b3.set_verified("ann@example.com", true).unwrap();
+        s2.save_client(&b3).unwrap();
+        assert!(s2.load_client().unwrap().unwrap().is_verified("ann@example.com"));
+        assert_eq!(parse(&b3.trust_info("ann@example.com")).unwrap()["verified"], true);
+        assert_eq!(parse(&b3.trust_info("zed@example.com")).unwrap()["known"], false);
+
+        // change the passcode in three calls, without rebuilding the store; the window and lock_hard
+        let old = "dog cat gerbil hamster monkey elephant giraffe penguin badger";
+        let ch1 = s2.begin_change_passcode("animals", old, "pin", "40291733", 30.0, "boot").unwrap();
+        let ch2 = s2.continue_change_passcode(&dev.mix(&ch1.try_into().unwrap()).unwrap(), 30.0, "boot").unwrap();
+        s2.finish_change_passcode(&dev.mix(&ch2.try_into().unwrap()).unwrap()).unwrap();
+        assert_eq!(&s2.get("state", "device").unwrap().unwrap(), &b3.save(), "the data is still there");
+        s2.set_policy("daily", 0).unwrap();
+        s2.lock();
+        assert!(
+            s2.begin_unlock("animals", old, 40.0, "boot").is_err() || {
+                let ch = s2.begin_unlock("animals", old, 40.0, "boot").unwrap();
+                s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 40.0, "boot").is_err()
+            }
+        );
+        let ch = s2.begin_unlock("pin", "40291733", 50.0, "boot").unwrap();
+        s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 50.0, "boot").unwrap();
+        let ch = s2.session_challenge(50.0, "boot").unwrap();
+        s2.cache_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 50.0, "boot").unwrap();
+        s2.lock();
+        assert_eq!(parse(&s2.status(60.0, "boot").unwrap()).unwrap()["resumable"], true);
+        s2.lock_hard().unwrap();
+        assert_eq!(parse(&s2.status(60.0, "boot").unwrap()).unwrap()["resumable"], false, "lock_hard forgets the cached unlock");
+        assert!(s2.resume_challenge(60.0, "boot").is_err());
     }
 }

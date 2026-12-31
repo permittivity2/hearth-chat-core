@@ -86,6 +86,15 @@ grep -q "^proposal $G" "$W/o" && grep -q "^group $G" "$W/o" && ok "ann's sync co
 t cat sync; has "^removed $G" && ok "cat learns she is out" || bad "cat removed"
 t bob sync; has "^commit $G" && ok "bob follows" || bad "bob follow"
 
+# cat is added back into the conversation she left: her old state is replaced, messages flow again
+t ann add "$G" cat@example.com; has "^group $G" && ok "ann adds cat back" || bad "re-add: $(cat "$W/o")"
+tc bob sync >/dev/null; tc bob2 sync >/dev/null
+t cat sync; has "^joined $G" && ! has "^error" && ok "cat is welcomed back into the same conversation" || bad "rejoin: $(cat "$W/o")"
+tc ann send "$G" "welcome back cat" >/dev/null
+t cat sync; has "text=welcome back cat" && ok "cat reads again" || bad "cat reads after rejoin"
+tc cat send "$G" "thanks" >/dev/null
+t ann sync; has "text=thanks" && ok "ann reads cat again" || bad "ann reads cat"
+
 # safety numbers
 A=$(tc ann verify bob@example.com | awk '/^safety bob/{ $1=$2=""; print }')
 B=$(tc bob verify ann@example.com | awk '/^safety ann/{ $1=$2=""; print }')

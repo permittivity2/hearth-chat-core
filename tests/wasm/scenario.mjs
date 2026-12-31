@@ -114,6 +114,53 @@ check(bob2.read.includes('after the reload'), 'bob reads after the reload');
 store2.lock();
 check(store2.is_locked(), 'locked again');
 
+// verified: kept in the client's own state (no side store)
+bob2.client.set_verified('ann@example.com', true);
+store2.finish_unlock(await bob.mix(store2.begin_unlock('animals', bob.passcode, now(), BOOT)), now(), BOOT);
+store2.save_client(bob2.client);
+check(store2.load_client().is_verified('ann@example.com') && JSON.parse(bob2.client.trust_info('ann@example.com')).verified === true,
+  'the verified mark is kept in the client state');
+
+// leave, then added back, then messages (a Welcome into a conversation this device was removed from)
+for (const p of JSON.parse(bob2.client.leave(gid))) api(bob.address, bob.device_id, 'POST', `/chat/conversations/${gid}/proposals`, p);
+r = sync(ann);
+const lc = JSON.parse(ann.client.commit_pending(gid));
+check(lc && lc.removed_devices.includes(bob.device_id), 'ann commits bob\'s leave');
+api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/commits`, lc);
+ann.client.commit_accepted(gid);
+r = sync(bob2);
+check(r.events.some((e) => e.type === 'commit' && e.removed_me), 'bob learns he is out');
+api(bob.address, bob.device_id, 'POST', '/chat/keypackages', JSON.parse(bob2.client.key_packages_body(2)));
+const claim2 = api(ann.address, ann.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['bob@example.com'] });
+const ac = JSON.parse(ann.client.add(gid, JSON.stringify(claim2)));
+api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/commits`, ac);
+ann.client.commit_accepted(gid);
+r = sync(bob2);
+check(r.errors.length === 0 && r.events.some((e) => e.type === 'joined' && e.group_id === gid), 'bob is welcomed back into the same conversation');
+const s5 = JSON.parse(ann.client.send_text(gid, 'welcome back', undefined, now()));
+api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/messages`, s5);
+const s6 = JSON.parse(bob2.client.send_text(gid, 'glad to be back', undefined, now()));
+api(bob.address, bob.device_id, 'POST', `/chat/conversations/${gid}/messages`, s6);
+sync(bob2); sync(ann);
+check(bob2.read.includes('welcome back') && ann.read.includes('glad to be back'), 'messages flow both ways after the re-add');
+
+// the passcode changed in place (three calls around the two device-key signatures), the window, lock_hard
+const c1 = store2.begin_change_passcode('animals', bob.passcode, 'pin', '40291733', now(), BOOT);
+const c2 = store2.continue_change_passcode(await bob.mix(c1), now(), BOOT);
+store2.finish_change_passcode(await bob.mix(c2));
+store2.set_policy('daily', 0);
+store2.lock();
+let refused = false;
+try { store2.finish_unlock(await bob.mix(store2.begin_unlock('animals', bob.passcode, now(), BOOT)), now(), BOOT); } catch { refused = true; }
+check(refused, 'the old passcode no longer opens the store');
+store2.finish_unlock(await bob.mix(store2.begin_unlock('pin', '40291733', now(), BOOT)), now(), BOOT);
+store2.cache_unlock(await bob.mix(store2.session_challenge(now(), BOOT)), now(), BOOT);
+check(store2.load_client().device_id() === bob.device_id, 'the new passcode opens it, the data kept');
+store2.lock();
+check(JSON.parse(store2.status(now(), BOOT)).resumable === true, 'daily: a reopen in this session may resume');
+store2.lock_hard();
+check(JSON.parse(store2.status(now(), BOOT)).resumable === false, 'lock_hard: a reload needs the passcode again');
+
 // nothing in clear: not on the relay, not in the stores' records
 const relayBytes = relay.dump();
 check(!relayBytes.includes(CANARY), 'the canary is in none of the relay\'s bytes');

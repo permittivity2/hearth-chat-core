@@ -700,3 +700,76 @@ fn fifty_people_and_no_more() {
     let entries: Vec<DirectoryEntry> = all.iter().flat_map(|a| r.claim(a)).collect();
     assert_eq!(zed.dev.create(&entries).unwrap_err(), CoreError::TooManyMembers(51));
 }
+
+#[test]
+fn leave_then_readded_then_messages() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    ann.add(&mut r, &g, "cat@example.com");
+    bob.sync(&r);
+    cat.sync(&r);
+    // bob leaves; ann commits it; bob learns he is out (his old state stays, inactive: the web client keeps it)
+    for p in bob.dev.leave(&g).unwrap() {
+        r.propose(&bob.id(), &p).unwrap();
+    }
+    ann.sync(&r);
+    let o = ann.dev.commit_pending(&g).unwrap().unwrap();
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    bob.sync(&r);
+    cat.sync(&r);
+    assert!(!bob.dev.is_active(&g).unwrap());
+    ann.say(&mut r, &g, "while bob was away").unwrap();
+    // ann adds bob back: the Welcome is for the same conversation id; bob's stale state is replaced
+    r.upload(&bob.dev, 1);
+    ann.add(&mut r, &g, "bob@example.com");
+    let res = bob.sync(&r);
+    assert!(res.iter().any(|e| matches!(e, Ok(Event::Joined { group_id, .. }) if *group_id == g)), "{res:?}");
+    assert!(bob.dev.is_active(&g).unwrap());
+    assert!(!bob.read.contains(&"while bob was away".to_string()), "what was said while he was out stays unreadable");
+    cat.sync(&r);
+    ann.say(&mut r, &g, "welcome back").unwrap();
+    bob.say(&mut r, &g, "glad to be back").unwrap();
+    bob.sync(&r);
+    ann.sync(&r);
+    cat.sync(&r);
+    assert!(bob.read.contains(&"welcome back".to_string()));
+    assert!(ann.read.contains(&"glad to be back".to_string()));
+    assert!(cat.read.contains(&"glad to be back".to_string()));
+    assert_eq!(bob.dev.epoch_authenticator(&g).unwrap(), ann.dev.epoch_authenticator(&g).unwrap());
+    // and it survives a restart of bob's device
+    let back = Device::restore(&bob.dev.save()).unwrap();
+    assert!(back.is_active(&g).unwrap());
+}
+
+#[test]
+fn a_refused_welcome_does_not_consume_the_key_package() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    let _cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    ann.add(&mut r, &g, "cat@example.com");
+    bob.sync(&r);
+    // ann removes bob, then adds him back at once; bob has not seen the removal yet
+    let o = ann.dev.remove_account(&g, "bob@example.com").unwrap();
+    let removal = r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    r.upload(&bob.dev, 1);
+    ann.add(&mut r, &g, "bob@example.com");
+    let welcome = r.welcomes.iter().rev().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
+    // a server reorders: the new Welcome before the removal. bob is still an active member, so it is refused --
+    // and the join's changes (the key package deleted by OpenMLS) are rolled back
+    assert!(matches!(bob.dev.ingest_one(&welcome), Err(CoreError::Refused(_))));
+    assert!(bob.dev.is_active(&g).unwrap(), "nothing changed");
+    // the removal, then the same Welcome again: it joins (the key package was not lost)
+    let removal_item = r.log.iter().find(|i| i.seq == removal).unwrap().clone();
+    assert!(matches!(bob.dev.ingest_one(&removal_item), Ok(Event::Commit { removed_me: true, .. })));
+    assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { .. })));
+    assert!(bob.dev.is_active(&g).unwrap());
+    ann.say(&mut r, &g, "after the reorder").unwrap();
+    bob.cursor = welcome.seq;
+    bob.sync(&r);
+    assert!(bob.read.contains(&"after the reorder".to_string()));
+    // a replayed older Welcome (the first one) is refused and changes nothing
+    let first = r.welcomes.iter().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
+    assert!(bob.dev.ingest_one(&first).is_err());
+    assert!(bob.dev.is_active(&g).unwrap());
+}

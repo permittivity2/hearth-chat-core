@@ -606,24 +606,55 @@ impl Device {
     }
 
     pub fn join_flagged(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Vec<u8>> {
+        // A failed join changes nothing: OpenMLS deletes the key package (and may delete a replaced group) before the
+        // join can still fail, so the device's storage is put back as it was on any error. The key package stays
+        // usable, and the device can be welcomed again with it.
+        let snapshot = self.provider.storage().values.read().expect("storage lock").clone();
+        let r = self.join_inner(welcome, server_says_request);
+        if r.is_err() {
+            *self.provider.storage().values.write().expect("storage lock") = snapshot;
+        }
+        r
+    }
+
+    fn join_inner(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Vec<u8>> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|e| CoreError::Refused(format!("not an MLS message: {e:?}")))?;
         let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(CoreError::Refused("not a Welcome".into())) };
-        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None).map_err(mls)?;
+        let processed = ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), w).map_err(mls)?;
+        let gid = processed.unverified_group_info().group_id().as_slice().to_vec();
+        let new_epoch = processed.unverified_group_info().epoch().as_u64();
+        // Welcomed back into a conversation this device was removed from (or left): the old, inactive state is
+        // replaced -- only by a later epoch, and never while this device is still an active member.
+        let known = self.known_accounts();
+        let replacing = match self.groups.get_mut(&gid) {
+            None => false,
+            Some(old) if old.is_active() => {
+                return Err(CoreError::Refused("a Welcome into a conversation this device is still a member of".into()))
+            }
+            Some(old) if old.epoch().as_u64() >= new_epoch => {
+                return Err(CoreError::Refused("a Welcome older than this device's last state of the conversation".into()))
+            }
+            Some(old) => {
+                old.delete(self.provider.storage()).map_err(mls)?;
+                true
+            }
+        };
+        let staged = processed.into_staged_welcome(&self.provider, None).map_err(mls)?;
         let inviter = staged.welcome_sender().map_err(mls).and_then(|l| identity_of(l.credential())).ok();
         let g = staged.into_group(&self.provider).map_err(mls)?;
-        let gid = g.group_id().as_slice().to_vec();
+        if g.group_id().as_slice() != gid.as_slice() {
+            return Err(CoreError::Refused("the Welcome's group is not the one it named".into()));
+        }
         if g.members().filter_map(|m| identity_of(&m.credential).ok()).map(|i| i.address).collect::<BTreeSet<_>>().len()
             > MAX_GROUP_ACCOUNTS
         {
-            // joined by MLS, but more people than a conversation holds: refuse to keep it
-            let mut g = g;
-            g.delete(self.provider.storage()).map_err(mls)?;
+            // joined by MLS, but more people than a conversation holds: refused (the storage is put back)
             return Err(CoreError::TooManyMembers(MAX_GROUP_ACCOUNTS + 1));
         }
-        let known = self.known_accounts();
         let request = server_says_request || inviter.as_ref().map(|i| !known.contains(&i.address)).unwrap_or(true);
+        let name = if replacing { self.info.get(&gid).map(|i| i.name.clone()).unwrap_or_default() } else { String::new() };
         self.groups.insert(gid.clone(), g);
-        self.info.insert(gid.clone(), GroupInfo { name: String::new(), request, inviter });
+        self.info.insert(gid.clone(), GroupInfo { name, request, inviter });
         Ok(gid)
     }
 
