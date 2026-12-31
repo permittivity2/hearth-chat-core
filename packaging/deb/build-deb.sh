@@ -13,15 +13,16 @@ ARCH=$(dpkg --print-architecture)
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git -C "$TOP" log -1 --format=%ct)}
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 P="$W/pkg"
-install -d "$P/DEBIAN" "$P/usr/bin" "$P/usr/share/man/man1" "$P/usr/share/doc/hearth-chat" "$P/usr/share/bash-completion/completions"
-install -m 0755 "$BIN" "$P/usr/bin/hearth-chat"
+# off PATH: /usr/bin/hearth-chat is hearthd's relay daemon (the chat feature's, since hearthd 0.126.0), so this program
+# lives in /usr/libexec/hearth-chat/ and hearth-cli's chat commands (python3-hearth-chat) look for it there
+install -d "$P/DEBIAN" "$P/usr/libexec/hearth-chat" "$P/usr/share/man/man1" "$P/usr/share/doc/hearth-chat"
+install -m 0755 "$BIN" "$P/usr/libexec/hearth-chat/hearth-chat"
 gzip -9n -c "$HERE/hearth-chat.1" > "$P/usr/share/man/man1/hearth-chat.1.gz"
 install -m 0644 "$HERE/copyright" "$P/usr/share/doc/hearth-chat/copyright"
-install -m 0644 "$HERE/hearth-chat.bash-completion" "$P/usr/share/bash-completion/completions/hearth-chat"
 sed "s/@VERSION@/$VERSION/; s/@DATE@/$(date -u -R -d "@$SOURCE_DATE_EPOCH")/" "$HERE/changelog.in" | gzip -9n > "$P/usr/share/doc/hearth-chat/changelog.gz"
 # the shared libraries it needs (libc only: rustls/ring are linked in)
 mkdir -p "$W/src/debian"; printf 'Source: hearth-chat\n\nPackage: hearth-chat\nArchitecture: any\n' > "$W/src/debian/control"
-DEPS=$(cd "$W/src" && dpkg-shlibdeps -O "$P/usr/bin/hearth-chat" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
+DEPS=$(cd "$W/src" && dpkg-shlibdeps -O "$P/usr/libexec/hearth-chat/hearth-chat" 2>/dev/null | sed -n 's/^shlibs:Depends=//p')
 SIZE=$(du -sk --exclude=DEBIAN "$P" | cut -f1)
 cat > "$P/DEBIAN/control" <<CONTROL
 Package: hearth-chat

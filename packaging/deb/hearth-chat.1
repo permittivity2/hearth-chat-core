@@ -19,7 +19,9 @@ notice. The commands \fBsetup\fR, \fBnew\fR and \fBsend\fR say so in one line on
 \fB\-\-json\fR; \fBHEARTH_CHAT_NO_ALPHA_NOTICE=1\fR silences it); \fBsetup\fR always explains it in full.
 .PP
 The usual way to run it is through \fBhearth-cli\fR(1): \fBhearth-cli chat ...\fR (package python3-hearth-chat) runs
-this program with the profile's realm, account and token.
+this program with the profile's realm, account and token. The package installs it off \fBPATH\fR, as
+\fI/usr/libexec/hearth-chat/hearth-chat\fR: \fI/usr/bin/hearth-chat\fR is hearthd's relay daemon on a realm's own
+nodes, a different program.
 .SH THE DEVICE'S STATE
 Kept per realm and account in
 \fI${XDG_DATA_HOME:\-~/.local/share}/hearth-chat/REALM/ACCOUNT/\fR (mode 0700):
