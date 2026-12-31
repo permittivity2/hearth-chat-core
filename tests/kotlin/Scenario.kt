@@ -138,6 +138,7 @@ fun main(args: Array<String>) {
     ann.trust("bob@example.com", "ann@example.com")
     val claim = ann.api("POST", "/chat/keypackages/claim", """{"addresses":["bob@example.com","ann@example.com"]}""")
     val created = ann.client.createConversation(claim)
+    check(created.skippedDevices.isEmpty(), "no device of bob's was skipped (all listed)")
     val gid = created.groupId
     ann.store.saveClient(ann.client)
     ann.api("POST", "/chat/conversations", created.bodyJson)

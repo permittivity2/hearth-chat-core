@@ -162,7 +162,12 @@ pub struct Conversation {
     pub request: bool,
     /// This device is still a member (false after `removed_me`).
     pub active: bool,
+    /// The member view: devices vouched for by their account's signed list (stale and untrusted ones left out).
     pub members: Vec<ChatMember>,
+    /// Every MLS member, stale ones included.
+    pub all_members: Vec<ChatMember>,
+    /// Members their account's current list does not name: remove them with [`ChatClient::remove_stale`].
+    pub stale_devices: Vec<ChatMember>,
 }
 
 /// A new conversation: its id and the body of `chat-conversation-create`.
@@ -170,6 +175,9 @@ pub struct Conversation {
 pub struct CreatedConversation {
     pub group_id: String,
     pub body_json: String,
+    /// Claimed devices left out because their account's signed list does not name them (stale: left over from before
+    /// the person set chat up again, or not approved yet). Informative; never added.
+    pub skipped_devices: Vec<String>,
 }
 
 /// A message (text, reply, reaction, name) ready to post: the body of `chat-send` and the message's own id (keep it
@@ -342,6 +350,7 @@ impl ChatClient {
             Ok(CreatedConversation {
                 body_json: json!({"group_id": gid, "epoch": o.epoch, "devices": o.added, "welcomes": c["welcomes"]}).to_string(),
                 group_id: gid,
+                skipped_devices: o.skipped,
             })
         })
     }
@@ -498,11 +507,35 @@ impl ChatClient {
                     name: info.name,
                     request: info.request,
                     active: d.is_active(&g)?,
-                    members: members(&d.members(&g)?),
+                    members: members(&d.listed_members(&g)?),
+                    all_members: members(&d.members(&g)?),
+                    stale_devices: members(&d.stale_members(&g)?),
                 });
             }
             Ok(out)
         })
+    }
+    /// After setting chat up again with a new identity: of this account's devices the relay holds (the
+    /// `chat-devices` answer as JSON, or a JSON list of ids), the ones not on the new signed list. Remove each with
+    /// `chat-device-remove` (DELETE `/chat/devices/{id}`). Never this device.
+    pub fn stale_own_devices(&self, devices_json: String) -> Res<Vec<String>> {
+        let v = parse(&devices_json)?;
+        let list = v.get("items").cloned().unwrap_or(v);
+        let ids: Vec<String> = list
+            .as_array()
+            .ok_or(ChatError::Invalid { reason: "a list of devices".into() })?
+            .iter()
+            .filter_map(|d| d.as_str().map(String::from).or_else(|| d["device_id"].as_str().map(String::from)))
+            .collect();
+        self.with(|d| Ok(d.stale_own_devices(&ids)))
+    }
+    /// Members of a conversation whose account's current signed list does not name them.
+    pub fn stale_members(&self, group_id: String) -> Res<Vec<ChatMember>> {
+        self.with(|d| Ok(members(&d.stale_members(&gid_bytes(&group_id)?)?)))
+    }
+    /// Commit the removal of the stale members: a `chat-commit` body, or none when there are none.
+    pub fn remove_stale(&self, group_id: String) -> Res<Option<String>> {
+        self.with(|d| Ok(d.remove_stale(&gid_bytes(&group_id)?)?.map(|o| outgoing_commit(&o).to_string())))
     }
     /// The conversations waiting in Requests.
     pub fn requests(&self) -> Res<Vec<String>> {

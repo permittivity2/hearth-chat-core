@@ -154,6 +154,7 @@ final class ScenarioTests: XCTestCase {
         try ann.trust(["bob@example.com", "ann@example.com"])
         let claim = try ann.api("POST", "/chat/keypackages/claim", #"{"addresses":["bob@example.com","ann@example.com"]}"#)
         let created = try ann.client.createConversation(claimJson: claim)
+        XCTAssertTrue(created.skippedDevices.isEmpty, "no device of bob's was skipped (all listed)")
         let gid = created.groupId
         try ann.store.saveClient(client: ann.client)
         _ = try ann.api("POST", "/chat/conversations", created.bodyJson)

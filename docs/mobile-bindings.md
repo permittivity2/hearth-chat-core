@@ -107,6 +107,26 @@ for e in r.events { if case let .message(groupId, _, sender, id, ts, kind, text,
 try store.saveClient(client: client)
 ```
 
+## Setting chat up again (stale devices, 2026-12-31)
+
+When a person sets chat up again on an account (a reinstall, chat forgotten on the phone) the new device makes a new
+identity, and the relay still holds the account's old devices. Right after `createIdentity` and publishing it
+(`chat-identity-set`):
+
+1. `GET /chat/devices` (the account's devices on the relay);
+2. `staleOwnDevices(devicesJson)` (Kotlin) / `staleOwnDevices(devicesJson:)` (Swift) -- the ids of this account's
+   devices that the new signed list does not name, never this device;
+3. `DELETE /chat/devices/{id}` for each.
+
+Until that is done (or if it fails), other clients **skip** those devices instead of refusing the chat:
+`CreatedConversation.skippedDevices` lists the ones left out of a new conversation (the `add` commit body carries
+`skipped_devices` too; informative, the relay ignores it). Only when an account has no listed device left does
+`createConversation` / `add` fail, with `ChatError.Core` whose reason names the address and says they must set chat
+up again. A device the list names with another key is still refused (an attack). In existing conversations
+`Conversation.members` is the member view (stale and untrusted devices left out), `Conversation.allMembers` every MLS
+member, `Conversation.staleDevices` the stale ones; `staleMembers(groupId)` and `removeStale(groupId)` (a
+`chat-commit` body, or null) take them out. The sequence is also docs/format-v1.md section 8.5.
+
 ## Threading
 
 Every object is thread-safe (a mutex inside) and **every call blocks**. Call from a background thread: Kotlin

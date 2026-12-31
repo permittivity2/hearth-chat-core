@@ -216,3 +216,42 @@ fn objects_are_thread_safe() {
         assert!(v(&h.join().unwrap())["key_packages"].as_array().unwrap().len() == 2);
     }
 }
+
+#[test]
+fn an_account_set_up_again() {
+    // bob's old phone stays registered (its key package still handed out); bob sets chat up again on a new phone
+    let old = ChatClient::new("bob@example.com".into(), "bob-old-device-00000000".into()).unwrap();
+    let _ = old.create_identity("phone".into(), "old".into()).unwrap();
+    let bob = ChatClient::new("bob@example.com".into(), "bob-new-device-00000000".into()).unwrap();
+    let ib = bob.create_identity("phone".into(), "new".into()).unwrap();
+    // the new phone names the relay's devices of its account to remove (the chat-devices answer's shape)
+    let devices = json!({"items": [{"device_id": "bob-old-device-00000000"}, {"device_id": "bob-new-device-00000000"}]});
+    assert_eq!(bob.stale_own_devices(devices.to_string()).unwrap(), vec!["bob-old-device-00000000".to_string()]);
+    // cat starts a chat before the old phone is removed: it is skipped, the chat works
+    let cat = ChatClient::new("cat@example.com".into(), "cat-device-000000000000".into()).unwrap();
+    let _ = cat.create_identity("phone".into(), "c".into()).unwrap();
+    cat.trust_identity("bob@example.com".into(), ib).unwrap();
+    let ko = v(&old.key_packages_body(1).unwrap());
+    let kn = v(&bob.key_packages_body(1).unwrap());
+    let claim = json!({"key_packages": [
+        {"address": "bob@example.com", "device_id": "bob-old-device-00000000", "key_package": ko["key_packages"][0]},
+        {"address": "bob@example.com", "device_id": "bob-new-device-00000000", "key_package": kn["key_packages"][0]}]});
+    let created = cat.create_conversation(claim.to_string()).unwrap();
+    assert_eq!(created.skipped_devices, vec!["bob-old-device-00000000".to_string()]);
+    let body = v(&created.body_json);
+    assert_eq!(body["devices"], json!(["bob-new-device-00000000"]));
+    let gid = created.group_id.clone();
+    let page = json!({"items": [{"seq": "c1.1", "kind": "welcome", "group_id": gid, "body": body["welcomes"][0]["body"]}]});
+    assert!(matches!(bob.ingest(page.to_string()).unwrap().events[0], ChatEvent::Joined { .. }));
+    let conv = &cat.conversations().unwrap()[0];
+    assert_eq!(conv.members.len(), 2);
+    assert!(conv.stale_devices.is_empty());
+    assert_eq!(cat.remove_stale(gid.clone()).unwrap(), None);
+    // only the old phone in a claim: bob has no current device (a Core error naming him)
+    let ko2 = v(&old.key_packages_body(1).unwrap());
+    let only_old = json!({"key_packages": [{"address": "bob@example.com", "device_id": "bob-old-device-00000000", "key_package": ko2["key_packages"][0]}]});
+    match cat.create_conversation(only_old.to_string()) {
+        Err(ChatError::Core { reason }) => assert!(reason.contains("bob@example.com") && reason.contains("set chat up again"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}

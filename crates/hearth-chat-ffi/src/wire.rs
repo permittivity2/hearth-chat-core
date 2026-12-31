@@ -38,6 +38,8 @@ pub(crate) fn outgoing_commit(o: &Outgoing) -> Value {
         "added_devices": o.added,
         "removed_devices": o.removed,
         "welcomes": o.added.iter().map(|d| json!({"device_id": d, "body": b64(o.welcome.as_deref().unwrap_or(&[]))})).collect::<Vec<_>>(),
+        // informative (the relay ignores it): claimed devices left out as not on their account's signed list
+        "skipped_devices": o.skipped,
     })
 }
 
