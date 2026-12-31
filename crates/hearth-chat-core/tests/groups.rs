@@ -468,6 +468,7 @@ fn a_second_device_of_one_account() {
     let res = ann.dev.ingest(&items);
     let Some(Ok(Event::Commit { problems, .. })) = res.last() else { panic!("{res:?}") };
     assert_eq!(problems, &vec![DeviceProblem::NotListed { address: "bob@example.com".into(), device_id: bob2.id() }]);
+    assert_eq!(Device::lists_needed(&res), vec!["bob@example.com".to_string()], "a stale copy of a list is fetched again");
     ann.fetch(&r, &["bob@example.com".into()]);
     assert!(ann.dev.check_group(&g).unwrap().is_empty(), "the new list vouches for bob's tablet");
     // the tablet joins: it is bob's own conversation, never a request

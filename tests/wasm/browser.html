@@ -1,0 +1,19 @@
+<!doctype html><meta charset="utf-8"><title>hearth-chat-wasm in a browser</title><pre id="out">running</pre>
+<script type="module">
+// tests/wasm/scenario.mjs in a real browser (headless Firefox in tests/wasm/browser.sh): the module built with
+// `wasm-bindgen --target web`, the WebCrypto device keys, the relay stub in the page.
+import init, * as w from './pkg/hearth_chat_wasm.js';
+import { run } from './scenario.mjs';
+const out = document.getElementById('out');
+const lines = [];
+const say = (l) => { lines.push(l); out.textContent = lines.join('\n'); };
+let failures = -1;
+try {
+  await init();
+  const t = performance.now();
+  failures = await run(w, say);
+  say(`# browser run ${Math.round(performance.now() - t)} ms; ${navigator.userAgent}`);
+} catch (e) { say(`NOT OK - threw: ${e}`); }
+say(failures === 0 ? '# all ok' : `# failures: ${failures}`);
+await fetch('/result', { method: 'POST', body: lines.join('\n') });
+</script>

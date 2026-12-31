@@ -14,7 +14,7 @@
 //! Joined and Commit events carry the **device-list problems** of the members they bring in (stage M1): a member not
 //! on its account's signed list. `NoList` means "fetch `chat-identity` for this address, then
 //! [`Device::check_group`]"; `NotListed` / `KeyMismatch` that remain after a fresh fetch are a ghost device, shown as
-//! a warning and removed by commit.
+//! a warning and removed by commit. [`Device::lists_needed`] names every address to fetch again.
 //!
 //! An item that cannot be processed comes back as an `Err` in its place; the others go on (one broken message does
 //! not stop a conversation).
@@ -134,8 +134,11 @@ impl Device {
         items.iter().map(|i| self.ingest_one(i)).collect()
     }
 
-    /// The addresses whose signed lists a page of events asks for (`NoList` problems): the platform fetches each
-    /// with `chat-identity`, feeds [`crate::TrustStore::update`] and calls [`Device::check_group`] again.
+    /// The addresses whose signed lists a page of events asks for: no list known yet (`NoList`), or a list that does
+    /// not (yet) name a device it brings in (`NotListed`, `KeyMismatch`: this device's copy may be older than the
+    /// account's newest). The platform fetches each with `chat-identity`, feeds [`crate::TrustStore::update`] and calls
+    /// [`Device::check_group`] again; what is still a problem then is a ghost device, for the app to warn about and
+    /// remove.
     pub fn lists_needed(events: &[Result<Event>]) -> Vec<String> {
         let mut out: Vec<String> = vec![];
         for e in events.iter().flatten() {
@@ -144,10 +147,12 @@ impl Device {
                 _ => continue,
             };
             for p in ps {
-                if let DeviceProblem::NoList(a) = p {
-                    if !out.contains(a) {
-                        out.push(a.clone());
-                    }
+                let a = match p {
+                    DeviceProblem::NoList(a) => a,
+                    DeviceProblem::NotListed { address, .. } | DeviceProblem::KeyMismatch { address, .. } => address,
+                };
+                if !out.contains(a) {
+                    out.push(a.clone());
                 }
             }
         }

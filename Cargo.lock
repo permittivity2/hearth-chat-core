@@ -670,6 +670,7 @@ name = "hearth-chat-ffi"
 version = "0.1.0"
 dependencies = [
  "hearth-chat-core",
+ "hearth-chat-store",
 ]
 
 [[package]]
@@ -700,18 +701,23 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hearth-chat-core",
+ "hearth-chat-store",
  "rustls",
  "rustls-pki-types",
  "serde_json",
  "ureq",
  "webpki-roots 0.26.11",
+ "zeroize",
 ]
 
 [[package]]
 name = "hearth-chat-wasm"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "hearth-chat-core",
+ "hearth-chat-store",
+ "serde_json",
  "wasm-bindgen",
 ]
 

@@ -578,6 +578,22 @@ impl PendingUnlock {
     }
 }
 
+/// The first half of a store's creation (see [`Store::begin_create`]). Zeroed when dropped.
+pub struct PendingCreate {
+    kind: PasscodeKind,
+    kdf: KdfParams,
+    policy: LockPolicy,
+    salt: [u8; 16],
+    stretched: Zeroizing<[u8; 32]>,
+    challenge: [u8; 32],
+}
+
+impl PendingCreate {
+    pub fn challenge(&self) -> [u8; 32] {
+        self.challenge
+    }
+}
+
 /// What the app shows on the lock screen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Status {
@@ -608,29 +624,56 @@ impl<B: Backend> Store<B> {
 
     /// Make a new store (first use: setting the passcode is part of it). Unlocked when it returns.
     pub fn create(
-        mut backend: B,
+        backend: B,
         passcode: &Passcode,
         secret: &dyn DeviceSecret,
         kdf: KdfParams,
         policy: LockPolicy,
         ctx: &Context,
     ) -> Result<Self> {
+        let p = Self::begin_create(passcode, kdf, policy)?;
+        let mixed = Zeroizing::new(secret.mix(&p.challenge)?);
+        let mut s = Self::finish_create(backend, p, &mixed, ctx)?;
+        s.start_session(secret, ctx)?;
+        Ok(s)
+    }
+
+    /// The first half of [`Store::create`] for a device secret that answers asynchronously (the browser): stretch the
+    /// passcode, answer the challenge for the device secret.
+    pub fn begin_create(passcode: &Passcode, kdf: KdfParams, policy: LockPolicy) -> Result<PendingCreate> {
+        check_policy(&policy)?;
+        kdf.check()?;
+        let salt: [u8; 16] = random_array()?;
+        let stretched = argon2id(passcode.bytes(), &salt, &kdf)?;
+        let challenge = challenge_of(&stretched);
+        Ok(PendingCreate { kind: passcode.kind(), kdf, policy, salt, stretched, challenge })
+    }
+
+    /// The second half: the device secret's answer to [`PendingCreate::challenge`]. A window other than "every open"
+    /// gets its cached unlock from [`Store::cache_unlock`] (or inside [`Store::create`]).
+    pub fn finish_create(mut backend: B, p: PendingCreate, mixed: &[u8; 32], _ctx: &Context) -> Result<Self> {
         if backend.get(HEADER)?.is_some() {
             return Err(StoreError::Exists);
         }
-        check_policy(&policy)?;
-        kdf.check()?;
         let data_key = Zeroizing::new(random_array::<32>()?);
-        let salt: [u8; 16] = random_array()?;
-        let wrapped = wrap_with(passcode, secret, &kdf, &salt, &data_key)?;
-        let mut header =
-            Header { kind: passcode.kind(), kdf, salt, wrapped, policy, failed: 0, last_failed_ms: 0, session: None, mac: [0; 32] };
+        let wrap = wrap_key(&p.salt, &p.stretched, mixed);
+        let wrapped = seal(&wrap, &wrap_aad(p.kind), &data_key[..])?;
+        let mut header = Header {
+            kind: p.kind,
+            kdf: p.kdf,
+            salt: p.salt,
+            wrapped,
+            policy: p.policy,
+            failed: 0,
+            last_failed_ms: 0,
+            session: None,
+            mac: [0; 32],
+        };
         let mut keys = Keys::locked();
         keys.set(&data_key);
         header.mac = hmac32(keys.mac()?, &[&header.settings_bytes()]);
         backend.clear()?;
         let mut s = Store { backend, header: Some(header), keys };
-        s.start_session(secret, ctx)?;
         s.write_header()?;
         Ok(s)
     }

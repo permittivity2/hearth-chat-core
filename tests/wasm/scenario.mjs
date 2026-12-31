@@ -1,0 +1,125 @@
+// The scenario the WASM module must pass, with web APIs only (crypto.subtle, atob): run by tests/wasm/node.mjs in Node
+// and by tests/wasm/browser.html in headless Firefox. `w` is the wasm-bindgen module, `say` prints a line.
+// Two accounts' devices, each a ChatClient over its own encrypted ChatStore whose device secret is a NON-EXTRACTABLE
+// WebCrypto HMAC key, talking through the relay stub (the M1 contract): register, publish identities, upload key
+// packages, create, join, send and receive both ways, a reply and a name, then a page reload (the store from its
+// IndexedDB records, unlocked with the passcode and the device key) and one more message. Checks: the canary reaches
+// the clients and is in none of the relay's bytes nor in the stores' records.
+
+import { createRelay } from '../relay-stub/relay.mjs';
+
+export async function run(w, say) {
+const subtle = globalThis.crypto.subtle;
+const relay = createRelay();
+let failures = 0;
+const check = (cond, what) => { say(`${cond ? 'ok' : 'NOT OK'} - ${what}`); if (!cond) failures++; };
+const CANARY = `HEARTH-PLAINTEXT-CANARY-wasm-${Date.now()}`;
+const api = (who, dev, method, p, body) => {
+  const h = { authorization: `Bearer ${who}` };
+  if (dev) h['x-hearth-device'] = dev;
+  const r = relay.handle(method, p, h, body ? JSON.parse(JSON.stringify(body)) : {});
+  if (r.status !== 200) throw new Error(`${method} ${p}: ${r.status} ${r.body.error}`);
+  return r.body;
+};
+const now = () => Date.now();
+const BOOT = 'node-test-boot-1';
+
+// a device: a non-extractable HMAC key (the WebCrypto device secret), a store, a client
+async function device(address, passcode) {
+  const key = await subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  check(key.extractable === false, `${address}: the device key is not extractable`);
+  const mix = async (challenge) => new Uint8Array(await subtle.sign('HMAC', key, challenge));
+  const store = w.ChatStore.load('[]');
+  const ch = store.begin_create('animals', passcode, 'every-open', 0);
+  store.finish_create(await mix(ch), now(), BOOT);
+  const { device_id } = api(address, null, 'POST', '/chat/devices', { label: 'node', kind: 'web' });
+  const client = new w.ChatClient(address, device_id);
+  api(address, device_id, 'PUT', '/chat/identity', JSON.parse(client.create_identity('web', 'node', now())));
+  api(address, device_id, 'POST', '/chat/keypackages', JSON.parse(client.key_packages_body(5)));
+  const idb = new Map(); // what the page writes to IndexedDB
+  const persist = () => {
+    store.save_client(client);
+    const { cleared, changes } = JSON.parse(store.take_changes());
+    if (cleared) idb.clear();
+    for (const [n, v] of changes) { if (v === null) idb.delete(n); else idb.set(n, v); }
+  };
+  persist();
+  return { address, device_id, client, store, mix, idb, persist, passcode, read: [] };
+}
+
+function trust(d, addresses) {
+  for (const a of addresses) d.client.trust_identity(a, JSON.stringify(api(d.address, d.device_id, 'GET', `/chat/identity/${a}`)), now());
+}
+
+function sync(d) {
+  const page = api(d.address, d.device_id, 'GET', `/chat/changes?since=${d.cursor || ''}`);
+  const r = JSON.parse(d.client.ingest(JSON.stringify(page)));
+  if (r.lists_needed.length) trust(d, r.lists_needed);
+  for (const e of r.events) {
+    if (e.type === 'message' && e.text) { d.read.push(e.text); d.store.index(e.id, e.text); }
+  }
+  d.cursor = page.cursor;
+  if (page.items.length) api(d.address, d.device_id, 'POST', '/chat/ack', { cursor: page.cursor });
+  d.persist();
+  return r;
+}
+
+const t0 = Date.now();
+check(w.self_test() === 'ok', `the module's self test (core ${w.core_version()})`);
+const ann = await device('ann@example.com', 'dog cat gerbil hamster monkey elephant giraffe penguin badger');
+const bob = await device('bob@example.com', 'lion snake butterfly ant grasshopper scorpion raccoon marmot turkey');
+
+// ann starts a conversation with bob
+trust(ann, ['bob@example.com', 'ann@example.com']);
+const claim = api(ann.address, ann.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['bob@example.com', 'ann@example.com'] });
+const create = JSON.parse(ann.client.create_conversation(JSON.stringify(claim)));
+const gid = create.group_id;
+api(ann.address, ann.device_id, 'POST', '/chat/conversations', create);
+ann.persist();
+let r = sync(bob);
+check(r.events[0]?.type === 'joined' && r.events[0].request === true, 'bob joined; a first chat from a stranger is a message request');
+check(JSON.parse(bob.client.check_group(gid)).length === 0, 'every member is on its account\'s signed device list');
+bob.client.accept(gid);
+
+// both ways, a reply, a name
+const s1 = JSON.parse(ann.client.send_text(gid, `hello bob ${CANARY}`, undefined, now()));
+api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/messages`, s1);
+sync(bob);
+check(bob.read.includes(`hello bob ${CANARY}`), 'bob read ann\'s message');
+const s2 = JSON.parse(bob.client.send_text(gid, 'hello ann', s1.id, now()));
+api(bob.address, bob.device_id, 'POST', `/chat/conversations/${gid}/messages`, s2);
+const s3 = JSON.parse(bob.client.rename(gid, 'Lunch crew', now()));
+api(bob.address, bob.device_id, 'POST', `/chat/conversations/${gid}/messages`, s3);
+r = sync(ann);
+check(ann.read.includes('hello ann') && r.events.some((e) => e.type === 'message' && e.to === s1.id), 'ann read bob\'s reply');
+check(JSON.parse(ann.client.conversations())[0].name === 'Lunch crew', 'the conversation\'s name reached ann');
+check(ann.client.safety_number('bob@example.com') === bob.client.safety_number('ann@example.com'), 'both see the same safety number');
+check(JSON.parse(bob.store.search('hello')).length === 1, 'bob\'s search index finds the message (on the device)');
+
+// a page reload for bob: the store from IndexedDB's records, locked; the passcode and the device key open it
+const records = JSON.stringify([...bob.idb]);
+const store2 = w.ChatStore.load(records);
+check(store2.is_locked(), 'reloaded: the store is locked');
+let threw = false;
+try { const ch = store2.begin_unlock('animals', 'dog cat gerbil hamster monkey elephant giraffe penguin badger', now(), BOOT); store2.finish_unlock(await bob.mix(ch), now(), BOOT); } catch { threw = true; }
+check(threw, 'a wrong passcode does not open it');
+const ch = store2.begin_unlock('animals', bob.passcode, now(), BOOT);
+store2.finish_unlock(await bob.mix(ch), now(), BOOT);
+const bob2 = { ...bob, client: store2.load_client(), store: store2 };
+check(bob2.client.device_id() === bob.device_id, 'the device came back from the encrypted store');
+const s4 = JSON.parse(ann.client.send_text(gid, 'after the reload', undefined, now()));
+api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/messages`, s4);
+sync(bob2);
+check(bob2.read.includes('after the reload'), 'bob reads after the reload');
+store2.lock();
+check(store2.is_locked(), 'locked again');
+
+// nothing in clear: not on the relay, not in the stores' records
+const relayBytes = relay.dump();
+check(!relayBytes.includes(CANARY), 'the canary is in none of the relay\'s bytes');
+for (const d of [ann, bob]) {
+  const all = [...d.idb].map(([n, v]) => n + atob(v)).join('');
+  check(!all.includes(CANARY) && !all.includes('Lunch crew') && !all.includes('hello'), `${d.address}: nothing in clear in the IndexedDB records`);
+}
+return failures;
+}

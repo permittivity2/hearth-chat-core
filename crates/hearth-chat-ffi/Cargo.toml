@@ -13,3 +13,4 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 hearth-chat-core = { workspace = true }
+hearth-chat-store = { workspace = true }

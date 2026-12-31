@@ -15,6 +15,8 @@ path = "src/main.rs"
 
 [dependencies]
 hearth-chat-core = { workspace = true }
+hearth-chat-store = { workspace = true }
+zeroize = "1.8"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
