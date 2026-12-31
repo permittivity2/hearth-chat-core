@@ -283,6 +283,18 @@ impl Passcode {
             Passcode::Animals { .. } => PasscodeKind::Animals,
         }
     }
+    /// [`Passcode::to_store`], and the Rust copy of what the person typed zeroed (0.1.2, fable-1 F11; the Kotlin and
+    /// Swift strings it came from cannot be).
+    pub(crate) fn into_store(mut self) -> Res<hearth_chat_store::Passcode> {
+        let r = self.to_store();
+        use zeroize::Zeroize;
+        match &mut self {
+            Passcode::Pin { digits } => digits.zeroize(),
+            Passcode::Passphrase { text } => text.zeroize(),
+            Passcode::Animals { picks } => picks.zeroize(),
+        }
+        r
+    }
     /// The store's canonical passcode under the apps' rules.
     pub(crate) fn to_store(&self) -> Res<hearth_chat_store::Passcode> {
         let rules = hearth_chat_store::Rules::apps();

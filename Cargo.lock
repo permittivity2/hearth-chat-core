@@ -754,6 +754,7 @@ dependencies = [
  "base64",
  "hearth-chat-core",
  "hearth-chat-store",
+ "libc",
  "serde_json",
  "uniffi",
  "zeroize",

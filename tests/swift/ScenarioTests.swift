@@ -159,7 +159,7 @@ final class ScenarioTests: XCTestCase {
         try ann.store.saveClient(client: ann.client)
         _ = try ann.api("POST", "/chat/conversations", created.bodyJson)
         var r = try bob.sync()
-        guard case let .joined(_, _, _, inviter, request, _)? = r.events.first else { return XCTFail("bob did not join") }
+        guard case let .joined(_, _, _, inviter, request, _, _)? = r.events.first else { return XCTFail("bob did not join") }
         XCTAssertTrue(request, "a first chat from a stranger is a message request")
         XCTAssertEqual(inviter, "ann@example.com")
         XCTAssertEqual(try bob.client.requests(), [gid])
@@ -186,7 +186,7 @@ final class ScenarioTests: XCTestCase {
         let claim3 = try ann.api("POST", "/chat/keypackages/claim", #"{"addresses":["cat@example.com"]}"#)
         try ann.commit(gid, ann.client.add(groupId: gid, claimJson: claim3))
         r = try cat.sync()
-        XCTAssertTrue(r.events.contains { if case let .joined(g, _, _, _, _, _) = $0 { return g == gid }; return false }, "cat joined")
+        XCTAssertTrue(r.events.contains { if case let .joined(g, _, _, _, _, _, _) = $0 { return g == gid }; return false }, "cat joined")
         try cat.client.accept(groupId: gid)
         try bob.sync()
         XCTAssertEqual(try bob.client.checkGroup(groupId: gid), [])
@@ -211,7 +211,7 @@ final class ScenarioTests: XCTestCase {
         try ann.commit(gid, ann.client.add(groupId: gid, claimJson: claimB))
         r = try bob.sync()
         XCTAssertTrue(r.errors.isEmpty, "\(r.errors)")
-        XCTAssertTrue(r.events.contains { if case let .joined(g, _, _, _, _, _) = $0 { return g == gid }; return false }, "bob is welcomed back")
+        XCTAssertTrue(r.events.contains { if case let .joined(g, _, _, _, _, _, replaced) = $0 { return g == gid && replaced?.needsConfirmation == false }; return false }, "bob is welcomed back (his state was inactive: replaced at once)")
         try cat.sync()
         try ann.send(gid, "welcome back")
         try bob.send(gid, "glad to be back")

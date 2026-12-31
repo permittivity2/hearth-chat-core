@@ -34,7 +34,17 @@ fn members(v: &[DeviceIdentity]) -> Vec<ChatMember> {
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum ChatEvent {
     /// This device joined a conversation (a Welcome). `request`: it waits in Requests until [`ChatClient::accept`].
-    Joined { group_id: String, epoch: u64, members: Vec<ChatMember>, inviter: Option<String>, request: bool, problems: Vec<String> },
+    /// `replaced` (0.1.2): this device had state of the conversation already -- see [`ReplacedState`]; when its
+    /// `needs_confirmation` is true NOTHING was replaced yet (`epoch`/`members` describe the offered copy).
+    Joined {
+        group_id: String,
+        epoch: u64,
+        members: Vec<ChatMember>,
+        inviter: Option<String>,
+        request: bool,
+        problems: Vec<String>,
+        replaced: Option<ReplacedState>,
+    },
     /// A message, decrypted. `kind`: text, reply, reaction, edit, delete, group-meta, or a kind this version does not
     /// know (show "something this version cannot show yet"). `to`: the message a reply/reaction/edit/delete is about;
     /// `emoji`: a reaction's (empty: the reaction was taken back); `name`: a group-meta's new name (empty: removed).
@@ -79,15 +89,48 @@ impl std::fmt::Debug for ChatEvent {
     }
 }
 
+/// A Welcome came for a conversation this device had state of (0.1.2, fable-1 F4).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct ReplacedState {
+    /// The epoch of this device's own state.
+    pub previous_epoch: u64,
+    /// Its members.
+    pub previous_members: Vec<ChatMember>,
+    /// true: this device's state was still ACTIVE (it never saw a removal), so nothing was replaced: a device removed
+    /// and added back while away looks exactly like a member's fork of the conversation. Show "<inviter> offers
+    /// another copy of this conversation (members ...); yours has (members ...)" and let the person choose:
+    /// [`ChatClient::confirm_replace`] or [`ChatClient::decline_replace`]. Meanwhile the own state keeps working.
+    /// false: the old state was inactive (removed, left) and was replaced at once, as in 0.1.1.
+    pub needs_confirmation: bool,
+}
+
+/// A Welcome kept aside until the person confirms or declines it ([`ChatClient::pending_replacements`]).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PendingReplacementInfo {
+    pub group_id: String,
+    /// The epoch and members of the offered copy.
+    pub epoch: u64,
+    pub members: Vec<ChatMember>,
+    /// The device whose Welcome it is.
+    pub inviter: Option<ChatMember>,
+    /// The epoch of this device's live state.
+    pub previous_epoch: u64,
+}
+
 fn event(e: &Event) -> ChatEvent {
     match e {
-        Event::Joined { group_id, epoch, members: m, inviter, request, problems } => ChatEvent::Joined {
+        Event::Joined { group_id, epoch, members: m, inviter, request, problems, replaced } => ChatEvent::Joined {
             group_id: gid_text(group_id),
             epoch: *epoch,
             members: members(m),
             inviter: inviter.as_ref().map(|i| i.address.clone()),
             request: *request,
             problems: problems.iter().map(|p| p.to_string()).collect(),
+            replaced: replaced.as_ref().map(|r| ReplacedState {
+                previous_epoch: r.previous_epoch,
+                previous_members: members(&r.previous_members),
+                needs_confirmation: r.needs_confirmation,
+            }),
         },
         Event::Message { group_id, sender, envelope, epoch } => {
             let (text, to, emoji, name) = match &envelope.body {
@@ -447,11 +490,20 @@ impl ChatClient {
         })
     }
 
-    /// Take in a `chat-changes` / `chat-wait` page (the JSON the realm answered).
+    /// Take in a `chat-changes` / `chat-wait` page (the JSON the realm answered). A page whose bodies are over
+    /// `MAX_PAGE_BYTES` (4 MiB) together is refused whole, an item over `MAX_ITEM_BYTES` (1 MiB) is an error of its own,
+    /// neither decoded (0.1.2: a hostile relay does not make the app allocate without bound).
     pub fn ingest(&self, page_json: String) -> Res<IngestResult> {
+        if page_json.len() > hearth_chat_core::MAX_PAGE_BYTES / 3 * 4 + 1024 * 1024 {
+            return Err(invalid("a chat-changes page over the 4 MiB a client takes"));
+        }
         self.with(|d| {
             let page = parse(&page_json)?;
             let items = page["items"].as_array().cloned().unwrap_or_default();
+            let total: usize = items.iter().map(|it| it["body"].as_str().map(|b| b.len() / 4 * 3).unwrap_or(0)).sum();
+            if total > hearth_chat_core::MAX_PAGE_BYTES {
+                return Err(invalid("a chat-changes page over the 4 MiB a client takes"));
+            }
             let mut results = vec![];
             let mut errors = vec![];
             for it in &items {
@@ -529,15 +581,46 @@ impl ChatClient {
             .filter(|d| d.get("revoked_at").is_none_or(|r| r.is_null()) && !d.get("revoked").and_then(|r| r.as_bool()).unwrap_or(false))
             .filter_map(|d| d.as_str().map(String::from).or_else(|| d.get("device_id").and_then(|x| x.as_str()).map(String::from)))
             .collect();
-        self.with(|d| Ok(d.stale_own_devices(&ids)))
+        // 0.1.2: an error without this account's own signed list (never "every other device"), and only on the device
+        // that holds the identity key
+        self.with(|d| Ok(d.stale_own_devices(&ids)?))
     }
     /// Members of a conversation whose account's current signed list does not name them.
     pub fn stale_members(&self, group_id: String) -> Res<Vec<ChatMember>> {
         self.with(|d| Ok(members(&d.stale_members(&gid_bytes(&group_id)?)?)))
     }
-    /// Commit the removal of the stale members: a `chat-commit` body, or none when there are none.
+    /// Commit the removal of the stale members: a `chat-commit` body, or none when there are none. A person's action,
+    /// never a timer (show the list version beside the button). 0.1.2: each stale member's account list must have been
+    /// fetched again ([`ChatClient::trust_identity`]) within the last two minutes, else [`ChatError::Core`] names the
+    /// addresses to fetch first ("fetch the signed device list of ... again first"): a relay that withholds a newer
+    /// list (the one that approved someone's new phone) must not make this device remove that phone.
     pub fn remove_stale(&self, group_id: String) -> Res<Option<String>> {
-        self.with(|d| Ok(d.remove_stale(&gid_bytes(&group_id)?)?.map(|o| outgoing_commit(&o).to_string())))
+        self.with(|d| Ok(d.remove_stale(&gid_bytes(&group_id)?, now_ms())?.map(|o| outgoing_commit(&o).to_string())))
+    }
+    /// The Welcomes kept aside: each would replace this device's live state of a conversation (0.1.2).
+    pub fn pending_replacements(&self) -> Res<Vec<PendingReplacementInfo>> {
+        self.with(|d| {
+            Ok(d.pending_replacements()
+                .iter()
+                .filter_map(|g| d.pending_replacement(g))
+                .map(|p| PendingReplacementInfo {
+                    group_id: gid_text(&p.group_id),
+                    epoch: p.epoch,
+                    members: members(&p.members),
+                    inviter: p.inviter.as_ref().map(ChatMember::from),
+                    previous_epoch: p.previous_epoch,
+                })
+                .collect())
+        })
+    }
+    /// The person chose the offered copy: this device's state of the conversation is dropped and the kept Welcome
+    /// joined. Answers the `Joined` event (`replaced.needs_confirmation` false). Save the client after it.
+    pub fn confirm_replace(&self, group_id: String) -> Res<ChatEvent> {
+        self.with(|d| Ok(event(&d.confirm_replace(&gid_bytes(&group_id)?)?)))
+    }
+    /// The person kept their own copy: the kept Welcome is dropped.
+    pub fn decline_replace(&self, group_id: String) -> Res<()> {
+        self.with(|d| Ok(d.decline_replace(&gid_bytes(&group_id)?)?))
     }
     /// The conversations waiting in Requests.
     pub fn requests(&self) -> Res<Vec<String>> {

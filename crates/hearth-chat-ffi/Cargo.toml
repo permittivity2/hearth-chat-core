@@ -18,6 +18,8 @@ hearth-chat-store = { workspace = true }
 serde_json = "1"
 base64 = "0.22"
 zeroize = "1.8"
+# clock_gettime for the store's monotonic clock (0.1.2); already in the lock file through other crates
+libc = "0.2"
 # UniFFI, proc-macro style (no UDL), pinned exactly: the generated Kotlin/Swift and the scaffolding must come from the
 # same version (tools/uniffi-bindgen pins the same). Only the scaffolding feature: cargo_metadata and the generators
 # stay in the build tool, never in the library the apps ship. MPL-2.0: see deny.toml.

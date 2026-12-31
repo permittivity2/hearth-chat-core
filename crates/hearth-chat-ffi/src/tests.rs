@@ -261,3 +261,96 @@ fn an_account_set_up_again() {
         other => panic!("{other:?}"),
     }
 }
+
+struct Keys(Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
+impl SessionKeys for Keys {
+    fn put(&self, name: String, secret: Vec<u8>, _ttl_ms: u64) -> Result<(), PlatformError> {
+        self.0.lock().unwrap().insert(name, secret);
+        Ok(())
+    }
+    fn get(&self, name: String) -> Result<Option<Vec<u8>>, PlatformError> {
+        Ok(self.0.lock().unwrap().get(&name).cloned())
+    }
+    fn remove(&self, name: String) -> Result<(), PlatformError> {
+        self.0.lock().unwrap().remove(&name);
+        Ok(())
+    }
+}
+struct Floor(Mutex<u64>);
+impl RollbackFloor for Floor {
+    fn floor(&self) -> Result<u64, PlatformError> {
+        Ok(*self.0.lock().unwrap())
+    }
+    fn set_floor(&self, g: u64) -> Result<(), PlatformError> {
+        let mut f = self.0.lock().unwrap();
+        *f = (*f).max(g);
+        Ok(())
+    }
+}
+
+/// 0.1.2 (fable-1 F1/F2/F10 through the FFI): the cached unlock needs the platform's session keys, not only the file
+/// and the device secret; the rollback floor refuses an older copy of the file; the counter key for a device secret
+/// behind a prompt; remove_stale needs a fresh list.
+#[test]
+fn the_0_1_2_store_surfaces() {
+    let path = tmp("hardening");
+    let secret = software_device_secret(vec![4; 32]).unwrap();
+    let boot = Arc::new(Boot(Mutex::new("boot-1".into())));
+    let keys = Arc::new(Keys(Mutex::new(Default::default())));
+    let floor = Arc::new(Floor(Mutex::new(0)));
+    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
+    s.set_session_keys(keys.clone()).unwrap();
+    s.set_rollback_floor(floor.clone()).unwrap();
+    s.create(pin("402917"), UnlockWindow::Daily, 0).unwrap();
+    s.put("m".into(), "k".into(), b"one".to_vec()).unwrap();
+    s.flush().unwrap();
+    let old = std::fs::read(&path).unwrap();
+    s.put("m".into(), "k".into(), b"two".to_vec()).unwrap();
+    s.flush().unwrap();
+    let st = s.status().unwrap();
+    assert!(st.counters_verified && st.generation >= 2, "{st:?}");
+    assert_eq!(*floor.0.lock().unwrap(), st.generation, "the floor follows the flushes");
+    drop(s);
+
+    // the app's process ends: with the platform's session keys the window survives it ...
+    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
+    s.set_session_keys(keys.clone()).unwrap();
+    assert!(s.status().unwrap().resumable);
+    s.resume().unwrap();
+    drop(s);
+    // ... and without them (a copy of the file and the device secret elsewhere) it does not
+    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
+    assert!(!s.status().unwrap().resumable);
+    assert_eq!(s.resume(), Err(ChatError::NoSession));
+    drop(s);
+
+    // the older file put back: refused against the floor
+    let now = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &old).unwrap();
+    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
+    s.set_rollback_floor(floor.clone()).unwrap();
+    match s.unlock(pin("402917")) {
+        Err(ChatError::Storage { reason }) => assert!(reason.contains("older"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    drop(s);
+    std::fs::write(&path, &now).unwrap();
+
+    // a device secret behind a prompt: the counter key handed over once, then the two-step unlock
+    let s = ChatStore::open(path.to_string_lossy().into(), Arc::new(Broken), boot.clone()).unwrap();
+    assert!(s.begin_unlock(pin("402917")).is_err(), "no counter key, no device secret: refused before anything is counted");
+    s.set_counter_key(secret.mix(s.counter_challenge()).unwrap()).unwrap();
+    let ch = s.begin_unlock(pin("402917")).unwrap();
+    s.finish_unlock(secret.mix(ch).unwrap()).unwrap();
+    assert_eq!(&s.get("m".into(), "k".into()).unwrap().unwrap(), b"two");
+    drop(s);
+
+    // remove_stale on a list copy older than two minutes: refused, naming the account to fetch again
+    let ann = ChatClient::new("ann@example.com".into(), "ann-device-000000000000".into()).unwrap();
+    ann.create_identity("phone".into(), "a".into()).unwrap();
+    assert!(ann.pending_replacements().unwrap().is_empty());
+    assert!(ann.stale_own_devices(r#"["ann-device-000000000000","ann-old-0000000000000000"]"#.into()).is_ok());
+    let fresh = ChatClient::new("ann@example.com".into(), "ann-tablet-0000000000000".into()).unwrap();
+    assert!(fresh.stale_own_devices(r#"["ann-device-000000000000"]"#.into()).is_err(), "no own list, no identity key: an error, never every device");
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}

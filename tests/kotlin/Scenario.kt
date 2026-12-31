@@ -194,7 +194,7 @@ fun main(args: Array<String>) {
     val claimB = ann.api("POST", "/chat/keypackages/claim", """{"addresses":["bob@example.com"]}""")
     ann.commit(gid, ann.client.add(gid, claimB))
     r = bob.sync()
-    check(r.errors.isEmpty() && r.events.any { it is ChatEvent.Joined && it.groupId == gid }, "bob is welcomed back into the same conversation")
+    check(r.errors.isEmpty() && r.events.any { it is ChatEvent.Joined && it.groupId == gid && it.replaced?.needsConfirmation == false }, "bob is welcomed back into the same conversation (inactive state: replaced at once)")
     cat.sync()
     ann.send(gid, "welcome back")
     bob.send(gid, "glad to be back")

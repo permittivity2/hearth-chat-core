@@ -14,7 +14,7 @@ use hearth_chat_store::{
 };
 use zeroize::Zeroize;
 
-use crate::platform::{BootIdProvider, DeviceSecret, ForeignSecret};
+use crate::platform::{mono_ms, BootIdProvider, DeviceSecret, ForeignSecret, ForeignSessionKeys, RollbackFloor, SessionKeys};
 use crate::{guard, lock, now_ms, ChatClient, ChatError, Passcode, PasscodeKind, Res};
 
 /// How long an unlock lasts (the person's chat-lock setting). Whatever the window, a restart of the device asks for
@@ -58,8 +58,13 @@ pub struct LockStatus {
     pub failed: u32,
     /// Milliseconds until the next attempt is allowed (0: now).
     pub retry_in_ms: u64,
-    /// Reopening without the passcode is possible now ([`ChatStore::resume`]): same boot, inside the window.
+    /// Reopening without the passcode is possible now ([`ChatStore::resume`]): same boot, inside the window, and the
+    /// session secret still where the platform keeps it ([`ChatStore::set_session_keys`]).
     pub resumable: bool,
+    /// The lock counters were checked against their MAC (0.1.2; false before the device secret was asked).
+    pub counters_verified: bool,
+    /// The store's generation (grows with every flush; [`RollbackFloor`] keeps the highest).
+    pub generation: u64,
 }
 
 #[derive(Default)]
@@ -69,6 +74,9 @@ struct State {
     pending_create: Option<PendingCreate>,
     pending_unlock: Option<PendingUnlock>,
     session_salt: Option<[u8; 16]>,
+    /// The device secret's answer to the counter challenge, given by the app ([`ChatStore::set_counter_key`]) when its
+    /// device secret cannot answer without the person.
+    counter_key: Option<zeroize::Zeroizing<[u8; 32]>>,
     change_new: Option<hearth_chat_store::Passcode>,
     pending_rewrap: Option<PendingCreate>,
 }
@@ -92,6 +100,8 @@ pub struct ChatStore {
     path: PathBuf,
     secret: Arc<dyn DeviceSecret>,
     boot: Arc<dyn BootIdProvider>,
+    sessions: Mutex<Option<Arc<dyn SessionKeys>>>,
+    floor: Mutex<Option<Arc<dyn RollbackFloor>>>,
     state: Mutex<State>,
 }
 
@@ -113,7 +123,34 @@ impl ChatStore {
         if boot.is_empty() {
             return Err(ChatError::Platform { reason: "the boot id is empty".into() });
         }
-        Ok(Context { now_ms: now_ms(), boot_session_id: boot })
+        Ok(Context { now_ms: now_ms(), boot_session_id: boot, mono_ms: mono_ms() })
+    }
+    fn secret(&self) -> Res<ForeignSecret> {
+        Ok(ForeignSecret(self.secret.clone(), lock(&self.floor)?.clone()))
+    }
+    fn session_keys(&self) -> Res<Box<dyn hearth_chat_store::SessionKeyStore>> {
+        Ok(match lock(&self.sessions)?.clone() {
+            Some(k) => Box::new(ForeignSessionKeys(k)),
+            None => Box::new(hearth_chat_store::MemorySessionKeys::new()),
+        })
+    }
+    /// Before a two-step call: the counters' key -- the app's (set_counter_key) or the device secret's answer now.
+    fn prime(&self, st: &mut State, ctx: &Context) -> Res<()> {
+        let secret = self.secret()?;
+        let given = st.counter_key.clone();
+        let s = st.s()?;
+        match given {
+            Some(k) => {
+                s.set_counter_key(&k, ctx)?;
+                if let Some(f) = hearth_chat_store::DeviceSecret::floor(&secret)? {
+                    if s.generation()? < f {
+                        return Err(hearth_chat_store::StoreError::Tampered("the store file is older than the one this device last wrote".into()).into());
+                    }
+                }
+                Ok(())
+            }
+            None => Ok(s.prime(&secret, ctx)?),
+        }
     }
     fn with<T>(&self, f: impl FnOnce(&mut State) -> Res<T>) -> Res<T> {
         guard(|| {
@@ -146,7 +183,49 @@ impl ChatStore {
             } else {
                 st.fresh = Some(backend);
             }
-            Ok(Arc::new(ChatStore { path, secret, boot, state: Mutex::new(st) }))
+            Ok(Arc::new(ChatStore {
+                path,
+                secret,
+                boot,
+                sessions: Mutex::new(None),
+                floor: Mutex::new(None),
+                state: Mutex::new(st),
+            }))
+        })
+    }
+
+    /// Where the session secret of a cached unlock (daily / weekly) is kept (0.1.2): call right after
+    /// [`ChatStore::open`]. Without it the window lasts as long as the app's process (the store file alone, with the
+    /// device secret, no longer opens within the window).
+    pub fn set_session_keys(&self, keys: Arc<dyn SessionKeys>) -> Res<()> {
+        guard(|| {
+            *lock(&self.sessions)? = Some(keys.clone());
+            let mut st = lock(&self.state)?;
+            if let Some(s) = st.store.as_mut() {
+                s.set_session_keys(Box::new(ForeignSessionKeys(keys)));
+            }
+            Ok(())
+        })
+    }
+    /// The platform's rollback floor (0.1.2, optional): a store file older than the highest generation the platform
+    /// kept is refused as tampered with. Call right after [`ChatStore::open`].
+    pub fn set_rollback_floor(&self, floor: Arc<dyn RollbackFloor>) -> Res<()> {
+        guard(|| {
+            *lock(&self.floor)? = Some(floor);
+            Ok(())
+        })
+    }
+    /// The challenge whose device-secret answer keys the lock counters' MAC (0.1.2): one per device, the same every
+    /// time. Only for an app whose device secret cannot answer without the person: ask it once, hand the answer to
+    /// [`ChatStore::set_counter_key`] before any two-step call. Otherwise the store asks the device secret itself.
+    pub fn counter_challenge(&self) -> Vec<u8> {
+        hearth_chat_store::counter_challenge().to_vec()
+    }
+    pub fn set_counter_key(&self, mixed: Vec<u8>) -> Res<()> {
+        let m = mixed32(&mixed)?;
+        self.with(|st| {
+            st.counter_key = Some(zeroize::Zeroizing::new(m));
+            Ok(())
         })
     }
 
@@ -170,6 +249,8 @@ impl ChatStore {
                     failed: 0,
                     retry_in_ms: 0,
                     resumable: false,
+                    counters_verified: false,
+                    generation: 0,
                 },
                 Some(s) => {
                     let x = s.status(&ctx)?;
@@ -182,6 +263,8 @@ impl ChatStore {
                         failed: x.failed,
                         retry_in_ms: x.retry_in_ms,
                         resumable: x.resumable,
+                        counters_verified: x.counters_verified,
+                        generation: x.generation,
                     }
                 }
             })
@@ -194,10 +277,10 @@ impl ChatStore {
     /// for daily/weekly, the unlock cached for this boot).
     pub fn create(&self, passcode: Passcode, window: UnlockWindow, wipe_after: u32) -> Res<()> {
         let ctx = self.ctx()?;
-        let p = passcode.to_store()?;
+        let p = passcode.into_store()?;
         self.with(|st| {
             let backend = st.fresh.take().ok_or(ChatError::StoreExists)?;
-            let r = Store::create(backend, &p, &ForeignSecret(self.secret.clone()), KdfParams::DEFAULT, policy(window, wipe_after), &ctx);
+            let r = Store::create_with(backend, &p, &self.secret()?, KdfParams::DEFAULT, policy(window, wipe_after), &ctx, self.session_keys()?);
             match r {
                 Ok(s) => {
                     st.store = Some(s);
@@ -213,7 +296,7 @@ impl ChatStore {
     /// The two-step [`ChatStore::create`]: answers the challenge for the device secret; then
     /// [`ChatStore::finish_create`] with its 32 bytes (then, for daily/weekly, `session_challenge` + `cache_unlock`).
     pub fn begin_create(&self, passcode: Passcode, window: UnlockWindow, wipe_after: u32) -> Res<Vec<u8>> {
-        let p = passcode.to_store()?;
+        let p = passcode.into_store()?;
         self.with(|st| {
             if st.store.is_some() {
                 return Err(ChatError::StoreExists);
@@ -229,8 +312,14 @@ impl ChatStore {
         self.with(|st| {
             let p = st.pending_create.take().ok_or_else(|| ChatError::Sequence { reason: "begin_create first".into() })?;
             let backend = st.fresh.take().ok_or(ChatError::StoreExists)?;
-            match Store::finish_create(backend, p, &mixed32(&mixed)?, &ctx) {
-                Ok(s) => {
+            let ck = match st.counter_key.clone() {
+                Some(k) => k,
+                None => zeroize::Zeroizing::new(hearth_chat_store::DeviceSecret::mix(&self.secret()?, &hearth_chat_store::counter_challenge())?),
+            };
+            match Store::finish_create(backend, p, &mixed32(&mixed)?, &ck, &ctx) {
+                Ok(mut s) => {
+                    s.set_session_keys(self.session_keys()?);
+                    let _ = hearth_chat_store::DeviceSecret::set_floor(&self.secret()?, s.generation()?);
                     st.store = Some(s);
                     Ok(())
                 }
@@ -249,19 +338,20 @@ impl ChatStore {
     pub fn unlock(&self, passcode: Passcode) -> Res<()> {
         let ctx = self.ctx()?;
         // a passcode the rules refuse cannot be the right one: refused as such, not counted (as in the browser)
-        let p = passcode.to_store()?;
+        let p = passcode.into_store()?;
         self.with(|st| {
             st.clear_pending();
-            Ok(st.s()?.unlock(&p, &ForeignSecret(self.secret.clone()), &ctx)?)
+            Ok(st.s()?.unlock(&p, &self.secret()?, &ctx)?)
         })
     }
     /// The two-step unlock: the challenge for the device secret, then [`ChatStore::finish_unlock`]; for daily/weekly
     /// then `session_challenge` + `cache_unlock` to cache it for this boot.
     pub fn begin_unlock(&self, passcode: Passcode) -> Res<Vec<u8>> {
         let ctx = self.ctx()?;
-        let p = passcode.to_store()?;
+        let p = passcode.into_store()?;
         self.with(|st| {
             st.clear_pending();
+            self.prime(st, &ctx)?;
             let pend = st.s()?.begin_unlock(&p, &ctx)?;
             let ch = challenge(pend.challenge());
             st.pending_unlock = Some(pend);
@@ -273,7 +363,11 @@ impl ChatStore {
         self.with(|st| {
             let p = st.pending_unlock.take().ok_or_else(|| ChatError::Sequence { reason: "begin_unlock first".into() })?;
             let m = mixed32(&mixed)?;
-            Ok(st.s()?.finish_unlock(p, &m, None, &ctx)?)
+            let s = st.s()?;
+            s.finish_unlock(p, &m, None, &ctx)?;
+            let g = s.generation()?;
+            let _ = hearth_chat_store::DeviceSecret::set_floor(&self.secret()?, g);
+            Ok(())
         })
     }
     /// For daily/weekly after a two-step unlock: the challenge to cache this unlock for this boot.
@@ -297,11 +391,14 @@ impl ChatStore {
     /// ([`ChatError::RestartNeedsPasscode`]), never after [`ChatStore::lock_hard`] ([`ChatError::NoSession`]).
     pub fn resume(&self) -> Res<()> {
         let ctx = self.ctx()?;
-        self.with(|st| Ok(st.s()?.resume(&ForeignSecret(self.secret.clone()), &ctx)?))
+        self.with(|st| Ok(st.s()?.resume(&self.secret()?, &ctx)?))
     }
     pub fn resume_challenge(&self) -> Res<Vec<u8>> {
         let ctx = self.ctx()?;
-        self.with(|st| Ok(challenge(st.s()?.resume_challenge(&ctx)?)))
+        self.with(|st| {
+            self.prime(st, &ctx)?;
+            Ok(challenge(st.s()?.resume_challenge(&ctx)?))
+        })
     }
     pub fn finish_resume(&self, mixed: Vec<u8>) -> Res<()> {
         let ctx = self.ctx()?;
@@ -339,7 +436,7 @@ impl ChatStore {
             s.set_policy(policy(window, wipe_after))?;
             if window != UnlockWindow::EveryOpen {
                 let (salt, ch) = s.session_challenge(&ctx)?;
-                let m = ForeignSecret(self.secret.clone());
+                let m = self.secret()?;
                 let mixed = hearth_chat_store::DeviceSecret::mix(&m, &ch)?;
                 s.cache_unlock(salt, &mixed, &ctx)?;
             }
@@ -350,11 +447,11 @@ impl ChatStore {
     /// data key stays, nothing is re-encrypted; the cached unlock is written again for the window.
     pub fn change_passcode(&self, old: Passcode, new: Passcode) -> Res<()> {
         let ctx = self.ctx()?;
-        let newp = new.to_store()?;
-        let oldp = old.to_store()?;
+        let newp = new.into_store()?;
+        let oldp = old.into_store()?;
         self.with(|st| {
             st.clear_pending();
-            let secret = ForeignSecret(self.secret.clone());
+            let secret = self.secret()?;
             let s = st.s()?;
             s.change_passcode(&oldp, &newp, &secret, KdfParams::DEFAULT, &ctx)?;
             if s.status(&ctx)?.window != SWindow::EveryOpen {
@@ -369,10 +466,11 @@ impl ChatStore {
     /// `ch2 = continue_change_passcode(mix(ch1))` (checks the old passcode); `finish_change_passcode(mix(ch2))`.
     pub fn begin_change_passcode(&self, old: Passcode, new: Passcode) -> Res<Vec<u8>> {
         let ctx = self.ctx()?;
-        let newp = new.to_store()?;
-        let oldp = old.to_store()?;
+        let newp = new.into_store()?;
+        let oldp = old.into_store()?;
         self.with(|st| {
             st.clear_pending();
+            self.prime(st, &ctx)?;
             let pend = st.s()?.begin_unlock(&oldp, &ctx)?;
             let ch = challenge(pend.challenge());
             st.pending_unlock = Some(pend);
@@ -452,8 +550,9 @@ impl ChatStore {
     }
     /// Make the changes so far durable (the file is written whole and renamed into place).
     pub fn flush(&self) -> Res<()> {
+        let secret = self.secret()?;
         self.with(|st| match st.store.as_mut() {
-            Some(s) => Ok(s.flush()?),
+            Some(s) => Ok(s.flush_with(&secret)?),
             None => Ok(()),
         })
     }
@@ -461,10 +560,11 @@ impl ChatStore {
     /// commit, an ingest before its ack).
     pub fn save_client(&self, client: Arc<ChatClient>) -> Res<()> {
         let mut state = client.save()?;
+        let secret = self.secret()?;
         let r = self.with(|st| {
             let s = st.s()?;
             s.put("state", b"device", &state)?;
-            Ok(s.flush()?)
+            Ok(s.flush_with(&secret)?)
         });
         state.zeroize();
         r
