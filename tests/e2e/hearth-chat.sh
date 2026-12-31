@@ -131,6 +131,8 @@ t dan new cat@example.com; jhas '.type=="skipped" and .address=="cat@example.com
 mk bobnew bob@example.com 'pin:918273'
 t bobnew setup --label reinstall; [ "$(grep -c '"type":"removed-device"' "$W/o")" = 2 ] && ok "bob's new setup removes his two old devices from the relay" || bad "re-setup: $(cat "$W/o")"
 t bob sync; c=$?; [ $c != 0 ] && ok "an old device of bob's is refused by the relay now (exit $c)" || bad "old device still accepted: $(cat "$W/o")"
+t ann new bob@example.com; c=$?
+[ $c = 4 ] && has 'the safety number with bob@example.com changed .*accept it first' && ok "a new chat with bob before accepting his new safety number says so (exit 4)" || bad "changed identity: $c $(cat "$W/o")"
 t ann verify bob@example.com --accept-new-identity; jhas '.type=="identity-changed" and .accepted==true' && ok "ann accepts bob's new safety number" || bad "accept new identity: $(cat "$W/o")"
 t ann members "$G"; jhas '.type=="stale-device" and .address=="bob@example.com"' && ! jhas '.type=="member" and .address=="bob@example.com"' && ok "ann's member view shows bob's old devices apart" || bad "members after re-setup: $(cat "$W/o")"
 t ann ls --offline; jhas ".conversation==\"$G\" and .stale_devices==2" && ok "ls counts the old devices" || bad "ls stale: $(cat "$W/o")"

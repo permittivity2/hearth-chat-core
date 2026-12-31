@@ -243,7 +243,9 @@ fn publish_identity(cx: &Cx, st: &State, signed: &SignedDeviceList) -> R<()> {
     Ok(())
 }
 
-fn fetch_identities(cx: &Cx, st: &mut State, addresses: &[String], accept_new: bool) -> R<()> {
+/// Fetch and check each address's signed device list; answers the addresses whose identity changed and was NOT accepted.
+fn fetch_identities(cx: &Cx, st: &mut State, addresses: &[String], accept_new: bool) -> R<Vec<String>> {
+    let mut changed = vec![];
     for a in addresses {
         let id = st.device_id()?;
         let v = match cx.api.call("GET", &format!("/chat/identity/{a}"), Some(&id), None)? {
@@ -261,16 +263,25 @@ fn fetch_identities(cx: &Cx, st: &mut State, addresses: &[String], accept_new: b
             Ok(_) => {}
             Err(CoreError::IdentityChanged(addr)) if accept_new => {
                 st.dev_mut()?.trust_mut().accept_identity_change(&addr, &signed, now_ms()).map_err(s)?;
-                cx.out.emit(json!({"type": "identity-changed", "address": addr, "accepted": true}), Some(format!("the safety number with {addr} changed: accepted (verify it again)")));
+                cx.out.emit(
+                    json!({"type": "identity-changed", "address": addr, "accepted": true}),
+                    Some(format!("the safety number with {addr} changed: accepted (verify it again)")),
+                );
             }
-            Err(CoreError::IdentityChanged(addr)) => cx.out.emit(
-                json!({"type": "identity-changed", "address": addr, "accepted": false}),
-                Some(format!("the safety number with {addr} changed: nothing is sent to them until you accept it (hearth-cli chat verify {addr} --accept-new-identity)")),
+            Err(CoreError::IdentityChanged(addr)) => {
+                cx.out.emit(
+                    json!({"type": "identity-changed", "address": addr, "accepted": false}),
+                    Some(format!("the safety number with {addr} changed: nothing is sent to them until you accept it (hearth-cli chat verify {addr} --accept-new-identity)")),
+                );
+                changed.push(addr);
+            }
+            Err(e) => cx.out.emit(
+                json!({"type": "identity-refused", "address": a, "error": e.to_string()}),
+                Some(format!("{a}'s device list refused: {e}")),
             ),
-            Err(e) => cx.out.emit(json!({"type": "identity-refused", "address": a, "error": e.to_string()}), Some(format!("{a}'s device list refused: {e}"))),
         }
     }
-    Ok(())
+    Ok(changed)
 }
 
 /// After a NEW identity is published (setting chat up again): this account's devices the relay still holds that the new
@@ -301,9 +312,14 @@ fn retire_stale_own_devices(cx: &Cx, st: &State) -> R<()> {
     Ok(())
 }
 
-/// The words for a create or an add the core refused (exit 4 for the other side's or a trust problem).
-fn refused_words(e: CoreError) -> Fail {
+/// The words for a create or an add the core refused (exit 4 for the other side's or a trust problem). A person whose
+/// new identity is not accepted here looks the same to the core (their new device is not on the list it knows).
+fn refused_words(e: CoreError, changed: &[String]) -> Fail {
     match e {
+        CoreError::NoCurrentDevice(a) if changed.contains(&a) => Fail(
+            REFUSED,
+            format!("the safety number with {a} changed (they may have set chat up again): accept it first, hearth-cli chat verify {a} --accept-new-identity"),
+        ),
         CoreError::NoCurrentDevice(a) => Fail(REFUSED, format!("{a} has not set chat up again on any current device")),
         CoreError::Untrusted(_) | CoreError::TooManyMembers(_) | CoreError::IdentityChanged(_) => Fail(REFUSED, e.to_string()),
         e => Fail(FAIL, e.to_string()),
@@ -675,7 +691,7 @@ fn new_id(st: &State) -> R<MessageId> {
 
 /// Add the devices of `addrs` not yet in the conversation (each checked against its signed list).
 fn add_addresses(cx: &Cx, st: &mut State, gid: &[u8], addrs: &[String], only: Option<Vec<String>>) -> R<()> {
-    fetch_identities(cx, st, addrs, false)?;
+    let changed = fetch_identities(cx, st, addrs, false)?;
     let gid2 = gid.to_vec();
     let addrs2 = addrs.to_vec();
     let make = move |st: &mut State| -> R<Outgoing> {
@@ -689,7 +705,7 @@ fn add_addresses(cx: &Cx, st: &mut State, gid: &[u8], addrs: &[String], only: Op
         if entries.is_empty() {
             return Err("every listed device of those addresses is in the conversation already".into());
         }
-        let o = st.dev_mut()?.add(&gid2, &entries).map_err(refused_words)?;
+        let o = st.dev_mut()?.add(&gid2, &entries).map_err(|e| refused_words(e, &changed))?;
         say_skipped(cx, &gid_text(&gid2), &entries, &o.skipped);
         Ok(o)
     };
@@ -779,10 +795,10 @@ fn create(cx: &Cx, st: &mut State, addrs: &[String], name: Option<String>) -> R<
     lookup_all(cx, st, addrs)?;
     let mut all = addrs.to_vec();
     all.push(st.address.clone());
-    fetch_identities(cx, st, &all, false)?;
+    let changed = fetch_identities(cx, st, &all, false)?;
     let me = st.device_id()?;
     let entries: Vec<DirectoryEntry> = claim(cx, st, &all)?.into_iter().filter(|e| e.device_id != me).collect();
-    let o = st.dev_mut()?.create(&entries).map_err(refused_words)?;
+    let o = st.dev_mut()?.create(&entries).map_err(|e| refused_words(e, &changed))?;
     let body = json!({"group_id": gid_text(&o.group_id), "epoch": o.epoch, "devices": o.added, "welcomes": welcomes(&o)});
     cx.api.ok("POST", "/chat/conversations", Some(&me), Some(&body))?;
     let g = gid_text(&o.group_id);
