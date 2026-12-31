@@ -25,7 +25,7 @@ ciphertext it has no key for (the server's side is the `chat` feature of hearthd
 | `hearth-chat-format` | the CBOR envelope, padding to size buckets, message ids, credential identities, device lists, safety numbers; no crypto beyond hashing |
 | `hearth-chat-core` | a device's MLS state (key packages, groups up to 50 people, add/remove/update commits, leaving by proposal, Welcomes, messages, names, message requests, saved state), the sync engine (a `chat-changes` page in, events out; the server's membership claims checked against each commit), the account identity key, its signed device list and the trust store every member is checked against (ghost, stale, forked and forged lists refused), safety numbers |
 | `hearth-chat-store` | the encrypted store on the device: a `Backend` trait (file, memory, a journal for IndexedDB), XChaCha20-Poly1305 values under blinded names, the data key wrapped by Argon2id(passcode) + a `DeviceSecret`, the lock (windows, boot session, delays, wipe), passcodes (PIN, passphrase, the 24-animal grid) with a strength estimate, an encrypted search index |
-| `hearth-chat-ffi` | the surface the UniFFI bindings wrap (Kotlin, Swift, Python: stages M1/M2) |
+| `hearth-chat-ffi` | the phone apps' core (UniFFI 0.33.0): `ChatClient`, `ChatStore` over a file, the `DeviceSecret` and `BootIdProvider` callbacks the apps implement; Kotlin in an `.aar` (arm64-v8a, x86_64, armeabi-v7a), Swift in an XCFramework + Swift package; tested on the JVM and the iOS simulator through the relay stub ([`docs/mobile-bindings.md`](docs/mobile-bindings.md)) |
 | `hearth-chat-wasm` | the browser build (wasm-bindgen): `ChatClient` and `ChatStore`, JSON in the realm's wire shapes in and out; tested in Node and headless Firefox (`tests/wasm/`) |
 | `hearth-chat-testclient` | one device on the command line, over the realm's API, its state in the encrypted store: tests, CI, the sandbox proofs (`tests/e2e/testclient.sh` runs it against the relay stub) |
 
@@ -42,6 +42,9 @@ wasm-bindgen --target nodejs --out-dir target/wasm-pkg/node target/wasm32-unknow
 node tests/wasm/node.mjs target/wasm-pkg/node          # the WASM module end to end through the relay stub
 tests/wasm/browser.sh target/wasm-pkg/web              # the same in headless Firefox (wasm-bindgen --target web)
 tests/e2e/testclient.sh target/release/hearth-chat-testclient   # the test client against the relay stub
+tests/kotlin/run.sh                                    # the Kotlin bindings on the JVM through the relay stub
+tools/build-android.sh dist-android                    # the .aar (docs/mobile-bindings.md; tools/mobile-env.sh first)
+tools/build-ios.sh dist-ios && tests/swift/run-simulator.sh dist-ios   # macOS: the XCFramework, the simulator test
 ```
 
 CI runs all of that, and builds every artefact twice on two runners and compares their sha256 (reproducible builds).

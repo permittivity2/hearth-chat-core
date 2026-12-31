@@ -32,9 +32,19 @@ criteria = "safe-to-deploy"
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.anyhow]]
+version = "1.0.105"
+criteria = "safe-to-deploy"
+notes = "stage M2: a run-time dependency of uniffi_core (the phone apps' bindings); widely used, unaudited by the imported sets at this version"
+
 [[exemptions.argon2]]
 version = "0.6.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.async-trait]]
+version = "0.1.95"
+criteria = "safe-to-deploy"
+notes = "stage M2: a run-time dependency of uniffi_core (the phone apps' bindings); widely used, unaudited by the imported sets at this version"
 
 [[exemptions.autocfg]]
 version = "1.5.2"
@@ -63,6 +73,11 @@ criteria = "safe-to-deploy"
 [[exemptions.block-buffer]]
 version = "0.12.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.bytes]]
+version = "1.12.2"
+criteria = "safe-to-deploy"
+notes = "stage M2: a run-time dependency of uniffi_core (the phone apps' bindings); widely used, unaudited by the imported sets at this version"
 
 [[exemptions.cc]]
 version = "1.16.0"
@@ -192,6 +207,21 @@ criteria = "safe-to-deploy"
 version = "0.14.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.equivalent]]
+version = "1.0.3"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
+[[exemptions.errno]]
+version = "0.3.14"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
+[[exemptions.fastrand]]
+version = "2.5.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
 [[exemptions.ff]]
 version = "0.14.0"
 criteria = "safe-to-deploy"
@@ -203,6 +233,11 @@ criteria = "safe-to-deploy"
 [[exemptions.form_urlencoded]]
 version = "1.2.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.fs-err]]
+version = "3.3.3"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.getrandom]]
 version = "0.2.17"
@@ -227,6 +262,11 @@ criteria = "safe-to-deploy"
 [[exemptions.half]]
 version = "2.7.1"
 criteria = "safe-to-deploy"
+
+[[exemptions.hashbrown]]
+version = "0.17.2"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.hax-lib]]
 version = "0.3.7"
@@ -315,6 +355,11 @@ criteria = "safe-to-deploy"
 [[exemptions.idna_adapter]]
 version = "1.2.2"
 criteria = "safe-to-deploy"
+
+[[exemptions.indexmap]]
+version = "2.15.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.inout]]
 version = "0.2.6"
@@ -423,6 +468,11 @@ criteria = "safe-to-deploy"
 [[exemptions.libloading]]
 version = "0.8.9"
 criteria = "safe-to-deploy"
+
+[[exemptions.linux-raw-sys]]
+version = "0.12.1"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.litemap]]
 version = "0.8.3"
@@ -580,6 +630,11 @@ criteria = "safe-to-deploy"
 version = "2.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.rustix]]
+version = "1.1.7"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
 [[exemptions.rustls]]
 version = "0.23.49"
 criteria = "safe-to-deploy"
@@ -620,6 +675,11 @@ criteria = "safe-to-deploy"
 version = "1.0.157"
 criteria = "safe-to-deploy"
 
+[[exemptions.serde_spanned]]
+version = "1.1.3"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
 [[exemptions.serdect]]
 version = "0.4.3"
 criteria = "safe-to-deploy"
@@ -631,6 +691,11 @@ criteria = "safe-to-deploy"
 [[exemptions.signature]]
 version = "3.0.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.siphasher]]
+version = "1.0.6"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.smallvec]]
 version = "1.16.7"
@@ -656,6 +721,11 @@ criteria = "safe-to-deploy"
 version = "0.14.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.tempfile]]
+version = "3.3.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
 [[exemptions.thiserror]]
 version = "2.0.27"
 criteria = "safe-to-deploy"
@@ -675,6 +745,26 @@ criteria = "safe-to-deploy"
 [[exemptions.tls_codec_derive]]
 version = "0.5.0"
 criteria = "safe-to-deploy"
+
+[[exemptions.toml]]
+version = "1.2.3+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
+[[exemptions.toml_datetime]]
+version = "1.1.3+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
+[[exemptions.toml_parser]]
+version = "1.1.7+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
+
+[[exemptions.toml_writer]]
+version = "1.2.0+spec-1.1.0"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.typenum]]
 version = "1.20.1"
@@ -771,6 +861,11 @@ criteria = "safe-to-deploy"
 [[exemptions.windows_x86_64_msvc]]
 version = "0.52.6"
 criteria = "safe-to-deploy"
+
+[[exemptions.winnow]]
+version = "1.0.5"
+criteria = "safe-to-deploy"
+notes = "stage M2: pulled by UniFFI's proc-macros/metadata (uniffi_macros, uniffi_meta, uniffi_pipeline): compile-time only, no code of it in the shipped library"
 
 [[exemptions.wnaf]]
 version = "0.14.1"

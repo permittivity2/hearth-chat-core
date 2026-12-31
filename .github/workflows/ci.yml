@@ -166,3 +166,117 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" out-deb/*.deb out-deb/SHA256SUMS --title "${GITHUB_REF_NAME}" --notes "hearth-chat ${GITHUB_REF_NAME#hearth-chat-v} (the terminal client, amd64); sha256 in SHA256SUMS"
+
+  # ---- stage M2: the phone apps' bindings (docs/mobile-bindings.md) ----------------------------------------------
+
+  kotlin-jvm:
+    # the Kotlin bindings over the host library on the JVM, the full scenario through the relay stub
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: kotlinc and JNA (pinned sha256)
+        run: tools/mobile-env.sh kotlin
+      - name: the scenario
+        run: |
+          . "$HOME/.local/share/hearth-mobile-tools/env.sh"
+          java -version
+          tests/kotlin/run.sh
+
+  android:
+    # the .aar twice on two runners; android-compare checks every byte is equal
+    strategy:
+      matrix:
+        pass: [a, b]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: the pinned toolchain and the Android targets
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android armv7-linux-androideabi
+      - name: the NDK r28c (sdkmanager checks Google's checksum)
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >>"$GITHUB_ENV"
+      - name: kotlinc and JNA (pinned sha256)
+        run: tools/mobile-env.sh kotlin
+      - name: build
+        run: |
+          . "$HOME/.local/share/hearth-mobile-tools/env.sh"
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/28.2.13676358"
+          tools/build-android.sh dist-android
+          cp dist-android/SHA256SUMS SHA256SUMS-android-${{ matrix.pass }}
+          cat dist-android/SIZES | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ matrix.pass }}
+          path: |
+            dist-android/
+            SHA256SUMS-android-${{ matrix.pass }}
+          retention-days: 30
+
+  android-compare:
+    needs: android
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: the two Android builds are byte for byte the same
+        run: |
+          cat android-a/SHA256SUMS-android-a
+          diff android-a/SHA256SUMS-android-a android-b/SHA256SUMS-android-b && echo "reproducible: the .aar, the jars and every .so are equal on both runners"
+
+  ios:
+    # the XCFramework and the Swift package on a macOS runner, and the Swift scenario on an iOS simulator
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Xcode, the pinned toolchain and the iOS targets
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -1)"
+          xcodebuild -version
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: build, then the scenario on the simulator
+        run: |
+          tests/swift/run-simulator.sh "$PWD/dist-ios"
+          cat dist-ios/SIZES dist-ios/SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "swiftpm checksum: $(cat dist-ios/CHECKSUM)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios
+          path: |
+            dist-ios/HearthChatFFI.xcframework.zip
+            dist-ios/HearthChat-swiftpm-*.zip
+            dist-ios/CHECKSUM
+            dist-ios/SHA256SUMS
+            dist-ios/SIZES
+          retention-days: 30
+
+  mobile-release:
+    # on a tag hearth-chat-v*: the .aar (+ sources, POM) and the XCFramework (+ the Swift package) on the release the
+    # deb job made, with SHA256SUMS-mobile; the apps pin version + sha256 (docs/mobile-bindings.md)
+    if: startsWith(github.ref, 'refs/tags/hearth-chat-v')
+    needs: [deb, android-compare, ios, kotlin-jvm]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: attach
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir out
+          cp android-a/dist-android/*.aar android-a/dist-android/*-sources.jar android-a/dist-android/*.pom out/
+          cp ios/HearthChatFFI.xcframework.zip ios/HearthChat-swiftpm-*.zip out/
+          (cd out && sha256sum * | tee SHA256SUMS-mobile)
+          echo "SwiftPM checksum of HearthChatFFI.xcframework.zip: $(cat ios/CHECKSUM)" >>out/SHA256SUMS-mobile
+          gh release upload "${GITHUB_REF_NAME}" out/* -R "${GITHUB_REPOSITORY}"

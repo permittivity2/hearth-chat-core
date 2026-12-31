@@ -3,7 +3,7 @@
 # LGPL are refused (libsignal and Wire's core-crypto stay out for that reason). Advisories: any RustSec advisory fails.
 [graph]
 # every target the core ships for: the native ones and the browser
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim", "wasm32-unknown-unknown"]
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android", "aarch64-apple-ios", "aarch64-apple-ios-sim", "x86_64-apple-ios", "wasm32-unknown-unknown"]
 all-features = false
 
 [advisories]
@@ -32,6 +32,18 @@ exceptions = [
     { name = "hpke-rs", allow = ["MPL-2.0"] },
     { name = "hpke-rs-crypto", allow = ["MPL-2.0"] },
     { name = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
+    # UniFFI (Mozilla), the bindings for the phone apps (stage M2): the same MPL-2.0 file-level copyleft, nothing
+    # modified, nothing else bound; the alternative is a hand-written C ABI + JNI + Swift glue (far more unsafe code
+    # to own). The generated Kotlin/Swift carry UniFFI's template code and are shipped as source inside the .aar's
+    # sources jar and the Swift package, which keeps the MPL's "source available" condition. Only the runtime and its
+    # proc-macros are here; the generator (uniffi_bindgen) is a build tool in tools/uniffi-bindgen, never shipped.
+    # DECIDE for Gardner beside hpke-rs.
+    { name = "uniffi", allow = ["MPL-2.0"] },
+    { name = "uniffi_core", allow = ["MPL-2.0"] },
+    { name = "uniffi_macros", allow = ["MPL-2.0"] },
+    { name = "uniffi_internal_macros", allow = ["MPL-2.0"] },
+    { name = "uniffi_meta", allow = ["MPL-2.0"] },
+    { name = "uniffi_pipeline", allow = ["MPL-2.0"] },
 ]
 
 [bans]

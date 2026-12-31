@@ -9,6 +9,8 @@ members = [
     "crates/hearth-chat-testclient",
     "crates/hearth-chat-cli",
 ]
+# the binding generator is a build tool with its own workspace and lock (docs/mobile-bindings.md)
+exclude = ["tools/uniffi-bindgen"]
 
 [workspace.package]
 version = "0.1.0"
