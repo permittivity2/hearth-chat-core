@@ -227,6 +227,12 @@ fn an_account_set_up_again() {
     // the new phone names the relay's devices of its account to remove (the chat-devices answer's shape)
     let devices = json!({"items": [{"device_id": "bob-old-device-00000000"}, {"device_id": "bob-new-device-00000000"}]});
     assert_eq!(bob.stale_own_devices(devices.to_string()).unwrap(), vec!["bob-old-device-00000000".to_string()]);
+    // the real relay's answer: {"devices": [...]}, a revoked device kept with revoked_at (gone already: not named)
+    let real = json!({"devices": [
+        {"device_id": "bob-old-device-00000000", "revoked_at": null},
+        {"device_id": "bob-gone-device-0000000", "revoked_at": "2026-12-30T10:00:00Z"},
+        {"device_id": "bob-new-device-00000000", "revoked_at": null, "current": true}]});
+    assert_eq!(bob.stale_own_devices(real.to_string()).unwrap(), vec!["bob-old-device-00000000".to_string()]);
     // cat starts a chat before the old phone is removed: it is skipped, the chat works
     let cat = ChatClient::new("cat@example.com".into(), "cat-device-000000000000".into()).unwrap();
     let _ = cat.create_identity("phone".into(), "c".into()).unwrap();

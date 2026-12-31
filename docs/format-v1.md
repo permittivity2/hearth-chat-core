@@ -237,7 +237,9 @@ new device, right after setting up:
 1. registers (`chat-device-add`), makes its identity and publishes it (`chat-identity-set`);
 2. asks the relay for the account's devices (`chat-devices`);
 3. passes their ids to `Device::stale_own_devices` (WASM `stale_own_devices(devices_json)`, mobile
-   `staleOwnDevices`): the ones not on the new list, never itself;
+   `staleOwnDevices`): the ones not on the new list, never itself. The WASM and mobile calls take the relay's answer
+   as it comes (`{"devices": [...]}`; `{"items": [...]}` or a plain list of ids too) and leave out devices revoked
+   already (`revoked_at` set) -- core 0.1.1;
 4. removes each (`chat-device-remove`, DELETE `/chat/devices/{id}`).
 Until step 4 (or when it fails), other clients skip those devices (section 4 rule 5), so chats with the person work.
 People who knew the old identity see "<address>'s safety number changed" and accept it (section 8.3). In existing
@@ -245,6 +247,11 @@ conversations the old devices are **stale members**: left out of the conversatio
 (`Device::listed_members`; `members` in the WASM conversation answer, with `all_members` and `stale_devices` beside
 it), and any member removes them by commit (`Device::remove_stale`). A Welcome or commit that names stale devices is
 not refused for that; they are simply not shown as members.
+
+The terminal client `hearth-chat` (0.1.1) runs steps 1-4 in `setup` (without `--join`), prints a `skipped` line per
+account whose devices a new chat or an add left out, refuses a person with no listed device ("<address> has not set
+chat up again on any current device", exit 4), shows stale members apart in `members` (`stale-device` lines) and
+`ls` (`stale_devices`), and takes them out with `remove-stale C`.
 
 ## 9. Safety numbers
 

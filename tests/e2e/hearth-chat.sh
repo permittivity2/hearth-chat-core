@@ -122,6 +122,35 @@ mk dan dan@example.com 'pin:550912'
 HEARTH_CHAT_NO_ALPHA_NOTICE=1 hc dan setup 2>"$W/e" >/dev/null
 grep -qF "the server cannot recover them" "$W/e" && grep -qF "No external security review" "$W/e" && grep -qF "end-to-end encrypted" "$W/e" && ok "setup explains the alpha (even with the env var)" || bad "setup text: $(cat "$W/e")"
 
+# setting chat up again (0.1.1, format-v1 8.5). A device registered but not on its account's signed list (cat's
+# tablet waiting for approval) is left out of a new chat, said in one line, never fatal:
+mk cat2 cat@example.com 'pin:246813'
+hc cat2 setup --label tablet --join >/dev/null
+t dan new cat@example.com; jhas '.type=="skipped" and .address=="cat@example.com"' && has '"type":"conversation"' && ok "dan's chat with cat leaves her unapproved tablet out, and starts" || bad "skipped: $(cat "$W/o")"
+# bob sets chat up again on a fresh terminal (a new identity, the old devices' files gone): his old devices go
+mk bobnew bob@example.com 'pin:918273'
+t bobnew setup --label reinstall; [ "$(grep -c '"type":"removed-device"' "$W/o")" = 2 ] && ok "bob's new setup removes his two old devices from the relay" || bad "re-setup: $(cat "$W/o")"
+t bob sync; c=$?; [ $c != 0 ] && ok "an old device of bob's is refused by the relay now (exit $c)" || bad "old device still accepted: $(cat "$W/o")"
+t ann verify bob@example.com --accept-new-identity; jhas '.type=="identity-changed" and .accepted==true' && ok "ann accepts bob's new safety number" || bad "accept new identity: $(cat "$W/o")"
+t ann members "$G"; jhas '.type=="stale-device" and .address=="bob@example.com"' && ! jhas '.type=="member" and .address=="bob@example.com"' && ok "ann's member view shows bob's old devices apart" || bad "members after re-setup: $(cat "$W/o")"
+t ann ls --offline; jhas ".conversation==\"$G\" and .stale_devices==2" && ok "ls counts the old devices" || bad "ls stale: $(cat "$W/o")"
+t ann remove-stale "$G"; jhas '.type=="committed" and (.removed|length)==2' && ok "remove-stale takes both out of the conversation" || bad "remove-stale: $(cat "$W/o")"
+t ann remove-stale "$G"; has '"type":"stale-none"' && ok "a second remove-stale has nothing to do" || bad "remove-stale again: $(cat "$W/o")"
+t ann add "$G" bob@example.com; has '"type":"committed"' && ok "ann adds bob's new device to the old conversation" || bad "add new bob: $(cat "$W/o")"
+hc bobnew sync >/dev/null; hc bobnew accept "$G" >/dev/null
+echo "welcome back bob" | hc ann send "$G" >/dev/null
+t bobnew read "$G"; has "welcome back bob" && ok "bob's new device reads the old conversation from now on" || bad "bobnew read: $(cat "$W/o")"
+G4=$(hc dan new bob@example.com | grep '^{' | jq -r 'select(.type=="conversation") | .conversation' | head -1)
+echo "hello again bob" | hc dan send "$G4" >/dev/null
+t bobnew read "$G4"; has "hello again bob" && ok "a third party's new chat reaches bob's new device" || bad "dan to bobnew: $(cat "$W/o")"
+# an account whose only device the relay hands out is not on its list: refused, naming the person (exit 4)
+mk eve eve@example.com 'pin:135792'; hc eve setup >/dev/null
+mk fay fay@example.com 'pin:864200'; mk fay2 fay@example.com 'pin:864201'
+F1=$(hc fay setup | grep '^{' | jq -r 'select(.type=="device") | .device'); hc fay2 setup --join >/dev/null
+curl -s -X DELETE -H 'Authorization: Bearer fay@example.com' "http://127.0.0.1:$PORT/api/v1/chat/devices/$F1" >/dev/null
+t eve new fay@example.com; c=$?
+[ $c = 4 ] && has 'fay@example.com has not set chat up again on any current device' && ok "a person with no current device is named in plain words (exit 4)" || bad "no current device: $c $(cat "$W/o")"
+
 # no plaintext in any file of the devices; modes
 if grep -rqa "$CANARY" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "the canary is in a file"; else ok "the canary is in none of the devices' files"; fi
 if grep -rqa "Lunch crew" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "a name in clear"; else ok "no conversation name in clear"; fi

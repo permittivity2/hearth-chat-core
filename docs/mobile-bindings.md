@@ -113,7 +113,8 @@ When a person sets chat up again on an account (a reinstall, chat forgotten on t
 identity, and the relay still holds the account's old devices. Right after `createIdentity` and publishing it
 (`chat-identity-set`):
 
-1. `GET /chat/devices` (the account's devices on the relay);
+1. `GET /chat/devices` (the account's devices on the relay; pass the answer as it comes: `{"devices": [...]}` --
+   devices revoked already (`revoked_at` set) are left out by the core, 0.1.1);
 2. `staleOwnDevices(devicesJson)` (Kotlin) / `staleOwnDevices(devicesJson:)` (Swift) -- the ids of this account's
    devices that the new signed list does not name, never this device;
 3. `DELETE /chat/devices/{id}` for each.

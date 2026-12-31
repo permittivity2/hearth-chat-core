@@ -70,7 +70,8 @@ export function createRelay() {
       return ok({ device_id: id });
     }
     if (method === 'GET' && p === '/chat/devices') {
-      return ok({ items: accountDevices(me).map((id) => ({ device_id: id, ...devices.get(id), current: id === devId })) });
+      // as the real relay answers: {devices: [...]}, revoked ones kept with revoked_at
+      return ok({ devices: [...devices].filter(([, d]) => d.account === me).map(([id, d]) => ({ device_id: id, label: d.label, kind: d.kind, revoked_at: d.revoked ? d.revokedAt : null, current: id === devId })) });
     }
     if ((m = p.match(/^\/chat\/requests\/([A-Za-z0-9_-]+)\/(accept|decline|block)$/)) && method === 'POST') {
       // the account's answer to a message request (the real relay ends a decline's delivery; the stub only answers)
@@ -80,6 +81,7 @@ export function createRelay() {
       const d = devices.get(m[1]);
       if (!d || d.account !== me) return err(404, 'no such device');
       d.revoked = true;
+      d.revokedAt = d.revokedAt || new Date().toISOString();
       return ok({ revoked: true });
     }
     if (method === 'PUT' && p === '/chat/identity') {

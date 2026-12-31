@@ -520,12 +520,14 @@ impl ChatClient {
     /// `chat-device-remove` (DELETE `/chat/devices/{id}`). Never this device.
     pub fn stale_own_devices(&self, devices_json: String) -> Res<Vec<String>> {
         let v = parse(&devices_json)?;
-        let list = v.get("items").cloned().unwrap_or(v);
+        let list = v.get("devices").or_else(|| v.get("items")).cloned().unwrap_or(v);
+        // revoked devices (`revoked_at` set, or `revoked: true`) are gone already
         let ids: Vec<String> = list
             .as_array()
             .ok_or(ChatError::Invalid { reason: "a list of devices".into() })?
             .iter()
-            .filter_map(|d| d.as_str().map(String::from).or_else(|| d["device_id"].as_str().map(String::from)))
+            .filter(|d| d.get("revoked_at").is_none_or(|r| r.is_null()) && !d.get("revoked").and_then(|r| r.as_bool()).unwrap_or(false))
+            .filter_map(|d| d.as_str().map(String::from).or_else(|| d.get("device_id").and_then(|x| x.as_str()).map(String::from)))
             .collect();
         self.with(|d| Ok(d.stale_own_devices(&ids)))
     }

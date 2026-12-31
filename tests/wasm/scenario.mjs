@@ -176,6 +176,8 @@ api(dan.address, dan.device_id, 'POST', '/chat/conversations', c3);
 const stale = JSON.parse(ann.client.stale_own_devices(JSON.stringify(api(ann.address, ann.device_id, 'GET', '/chat/devices'))));
 check(stale.length === 1 && stale[0] === oldAnn, 'ann\'s client names her unlisted device the relay still holds');
 for (const d of stale) api(ann.address, ann.device_id, 'DELETE', `/chat/devices/${d}`);
+const again = JSON.parse(ann.client.stale_own_devices(JSON.stringify(api(ann.address, ann.device_id, 'GET', '/chat/devices'))));
+check(again.length === 0, 'a removed (revoked) device is not named again: the relay keeps it with revoked_at');
 const after = api(dan.address, dan.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['ann@example.com'] });
 check(after.key_packages.every((k) => k.device_id !== oldAnn), 'removed: the relay hands out nothing of it any more');
 const conv = JSON.parse(dan.client.conversations()).find((c) => c.group_id === c3.group_id);

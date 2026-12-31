@@ -9,7 +9,7 @@
 //!   ls | requests | accept C | decline C | block C
 //!   new ADDRESS... [--name N]          send C|ADDRESS [--reply ID]  (the text on standard input)
 //!   read C [--since N] [--limit N] [--follow] [--offline]       sync | wait [--timeout N]
-//!   members C | add C ADDRESS... | remove C ADDRESS... | leave C | name C  (the name on standard input)
+//!   members C | add C ADDRESS... | remove C ADDRESS... | remove-stale C | leave C | name C  (the name on standard input)
 //!   verify ADDRESS [--mark] | devices | approve DEVICE KEY [--label L] | revoke DEVICE
 //!   serve                              JSON lines on standard input and output (hearth-cli's interactive and watch)
 //! ```
@@ -29,7 +29,7 @@ use hearth_chat_core::format::devicelist::{DeviceEntry, SignedDeviceList};
 use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::format::safety;
-use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DirectoryEntry, Event, Outgoing};
+use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing};
 use hearth_chat_store::{KdfParams, LockPolicy, Passcode, StoreError, UnlockWindow};
 use out::Out;
 use serde_json::{json, Value};
@@ -273,6 +273,58 @@ fn fetch_identities(cx: &Cx, st: &mut State, addresses: &[String], accept_new: b
     Ok(())
 }
 
+/// After a NEW identity is published (setting chat up again): this account's devices the relay still holds that the new
+/// signed list does not name are removed (`chat-devices`, then `chat-device-remove` for each; docs/format-v1.md 8.5).
+fn retire_stale_own_devices(cx: &Cx, st: &State) -> R<()> {
+    let id = st.device_id()?;
+    let v = cx.api.ok("GET", "/chat/devices", Some(&id), None)?;
+    let ids: Vec<String> = v["devices"]
+        .as_array()
+        .or(v["items"].as_array())
+        .into_iter()
+        .flatten()
+        .filter(|d| d["revoked_at"].is_null() && !d["revoked"].as_bool().unwrap_or(false))
+        .filter_map(|d| d["device_id"].as_str().map(String::from))
+        .collect();
+    for old in st.dev()?.stale_own_devices(&ids) {
+        match cx.api.call("DELETE", &format!("/chat/devices/{old}"), Some(&id), None)? {
+            Answer::Ok(_) | Answer::Refused(404, _) => {}
+            Answer::Refused(c, v) => {
+                return Err(Fail(REFUSED, format!("removing old device {old}: refused ({c}): {}", v["error"].as_str().unwrap_or("?"))))
+            }
+        }
+        cx.out.emit(
+            json!({"type": "removed-device", "device": old}),
+            Some(format!("removed device {old}: yours from an earlier setup, not on your new signed device list")),
+        );
+    }
+    Ok(())
+}
+
+/// The words for a create or an add the core refused (exit 4 for the other side's or a trust problem).
+fn refused_words(e: CoreError) -> Fail {
+    match e {
+        CoreError::NoCurrentDevice(a) => Fail(REFUSED, format!("{a} has not set chat up again on any current device")),
+        CoreError::Untrusted(_) | CoreError::TooManyMembers(_) | CoreError::IdentityChanged(_) => Fail(REFUSED, e.to_string()),
+        e => Fail(FAIL, e.to_string()),
+    }
+}
+
+/// Claimed devices the core left out (not on their account's signed list): one information line per account.
+fn say_skipped(cx: &Cx, g: &str, entries: &[DirectoryEntry], skipped: &[String]) {
+    let mut by: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for d in skipped {
+        let a = entries.iter().find(|e| e.device_id == *d).map(|e| e.address.clone()).unwrap_or_else(|| "?".into());
+        by.entry(a).or_default().push(d.clone());
+    }
+    for (a, ds) in by {
+        cx.out.emit(
+            json!({"type": "skipped", "conversation": g, "address": a, "devices": ds}),
+            Some(format!("{a} has an old device that was left out")),
+        );
+    }
+}
+
 // ---- what the commands share ----------------------------------------------------------------------------------------
 
 fn claim(cx: &Cx, st: &State, addresses: &[String]) -> R<Vec<DirectoryEntry>> {
@@ -465,10 +517,21 @@ fn sync_now(cx: &Cx, st: &mut State, no_commit: bool) -> R<usize> {
             let d = st.dev()?;
             if d.has_group(g) && d.is_active(g).unwrap_or(false) {
                 for p in d.check_group(g).map_err(s)? {
-                    cx.out.emit(
-                        json!({"type": "untrusted", "conversation": gid_text(g), "problem": p.to_string()}),
-                        Some(format!("[{}] warning: {p}", gid_text(g))),
-                    );
+                    match &p {
+                        // a device from before its owner set chat up again: shown apart, removed with remove-stale
+                        DeviceProblem::NotListed { address, device_id } => cx.out.emit(
+                            json!({"type": "stale-device", "conversation": gid_text(g), "address": address, "device": device_id}),
+                            Some(format!(
+                                "[{}] {address} has an old device in this conversation: hearth-cli chat remove-stale {}",
+                                gid_text(g),
+                                gid_text(g)
+                            )),
+                        ),
+                        _ => cx.out.emit(
+                            json!({"type": "untrusted", "conversation": gid_text(g), "problem": p.to_string()}),
+                            Some(format!("[{}] warning: {p}", gid_text(g))),
+                        ),
+                    }
                 }
             }
         }
@@ -626,10 +689,9 @@ fn add_addresses(cx: &Cx, st: &mut State, gid: &[u8], addrs: &[String], only: Op
         if entries.is_empty() {
             return Err("every listed device of those addresses is in the conversation already".into());
         }
-        st.dev_mut()?.add(&gid2, &entries).map_err(|e| match e {
-            CoreError::Untrusted(_) | CoreError::TooManyMembers(_) => Fail(REFUSED, e.to_string()),
-            e => Fail(FAIL, e.to_string()),
-        })
+        let o = st.dev_mut()?.add(&gid2, &entries).map_err(refused_words)?;
+        say_skipped(cx, &gid_text(&gid2), &entries, &o.skipped);
+        Ok(o)
     };
     let o = make(st)?;
     post_commit(cx, st, gid, o, &make)
@@ -720,10 +782,7 @@ fn create(cx: &Cx, st: &mut State, addrs: &[String], name: Option<String>) -> R<
     fetch_identities(cx, st, &all, false)?;
     let me = st.device_id()?;
     let entries: Vec<DirectoryEntry> = claim(cx, st, &all)?.into_iter().filter(|e| e.device_id != me).collect();
-    let o = st.dev_mut()?.create(&entries).map_err(|e| match e {
-        CoreError::Untrusted(_) | CoreError::TooManyMembers(_) | CoreError::IdentityChanged(_) => Fail(REFUSED, e.to_string()),
-        e => Fail(FAIL, e.to_string()),
-    })?;
+    let o = st.dev_mut()?.create(&entries).map_err(refused_words)?;
     let body = json!({"group_id": gid_text(&o.group_id), "epoch": o.epoch, "devices": o.added, "welcomes": welcomes(&o)});
     cx.api.ok("POST", "/chat/conversations", Some(&me), Some(&body))?;
     let g = gid_text(&o.group_id);
@@ -733,6 +792,7 @@ fn create(cx: &Cx, st: &mut State, addrs: &[String], name: Option<String>) -> R<
         json!({"type": "conversation", "conversation": g, "with": addrs, "devices": o.added.len()}),
         Some(format!("conversation {g} with {}", addrs.join(", "))),
     );
+    say_skipped(cx, &g, &entries, &o.skipped);
     if let Some(n) = name {
         let gid = o.group_id.clone();
         let env = st.dev_mut()?.rename(&gid, &n, now_ms()).map_err(s)?;
@@ -867,6 +927,9 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             } else {
                 let signed = st.dev_mut()?.create_account_identity("cli", &label, now_ms()).map_err(s)?;
                 publish_identity(cx, &st, &signed)?;
+                st.save()?;
+                // set up again (a new identity): the account's devices of an earlier setup go (format-v1 8.5)
+                retire_stale_own_devices(cx, &st)?;
             }
             st.save()?;
             let up = cx.api.ok("POST", "/chat/keypackages", Some(&id), Some(&json!({"key_packages": kps, "last_resort": lr})))?;
@@ -999,9 +1062,10 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                 let with: Vec<String> = d.accounts(&g).unwrap_or_default().into_iter().filter(|x| *x != st.address).collect();
                 let verified = !with.is_empty() && with.iter().all(|x| d.trust().get(x).map(|k| k.verified).unwrap_or(false));
                 let unread = c["n"].as_u64().unwrap_or(0).saturating_sub(c["read"].as_u64().unwrap_or(0));
+                let stale = d.stale_members(&g).map(|v| v.len()).unwrap_or(0);
                 rows.push(json!({"type": "conversation", "conversation": t, "name": c["name"].as_str().unwrap_or(&info.name), "with": with,
                                  "unread": unread, "request": info.request, "active": d.is_active(&g).unwrap_or(false), "verified": verified,
-                                 "last_ms": c["last_ms"], "epoch": d.epoch(&g).unwrap_or(0)}));
+                                 "last_ms": c["last_ms"], "epoch": d.epoch(&g).unwrap_or(0), "stale_devices": stale}));
             }
             rows.sort_by_key(|r| std::cmp::Reverse(r["last_ms"].as_u64().unwrap_or(0)));
             if rows.is_empty() {
@@ -1026,7 +1090,11 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                     } else {
                         ""
                     },
-                );
+                ) + if r["active"].as_bool().unwrap_or(false) && r["stale_devices"].as_u64().unwrap_or(0) > 0 {
+                    "  [old devices: remove-stale]"
+                } else {
+                    ""
+                };
                 cx.out.emit(r, Some(h));
             }
         }
@@ -1210,7 +1278,8 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let gid = resolve(st, &pos(0, "members CONVERSATION")?)?;
             let d = st.dev()?;
             let mut by: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-            for m in d.members(&gid).map_err(s)? {
+            // the member view: devices vouched for by their account's signed list (old and untrusted ones apart)
+            for m in d.listed_members(&gid).map_err(s)? {
                 by.entry(m.address).or_default().push(m.device_id);
             }
             for (addr, devs) in by {
@@ -1221,6 +1290,32 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                     json!({"type": "member", "conversation": gid_text(&gid), "address": addr, "devices": devs, "verified": verified, "you": you}),
                     Some(format!("{addr}{}  {} device(s){}", if you { " (you)" } else { "" }, devs.len(), if verified { "  [verified]" } else { "" })),
                 );
+            }
+            for m in d.stale_members(&gid).map_err(s)? {
+                cx.out.emit(
+                    json!({"type": "stale-device", "conversation": gid_text(&gid), "address": m.address, "device": m.device_id}),
+                    Some(format!(
+                        "{}  an old device ({}), not on their signed list: hearth-cli chat remove-stale {}",
+                        m.address,
+                        m.device_id,
+                        gid_text(&gid)
+                    )),
+                );
+            }
+        }
+
+        "remove-stale" => {
+            let st = unlocked(cx, slot)?;
+            sync_quiet(cx, st)?;
+            let gid = resolve(st, &pos(0, "remove-stale CONVERSATION")?)?;
+            let g2 = gid.clone();
+            let make = move |st: &mut State| -> R<Option<Outgoing>> { Ok(st.dev_mut()?.remove_stale(&g2).map_err(s)?) };
+            match make(st)? {
+                None => cx.out.emit(
+                    json!({"type": "stale-none", "conversation": gid_text(&gid)}),
+                    Some(format!("[{}] no old devices to remove", label(st, &gid_text(&gid)))),
+                ),
+                Some(o) => post_commit(cx, st, &gid, o, &|st| make(st)?.ok_or_else(|| "no old devices to remove any more".into()))?,
             }
         }
 
@@ -1588,7 +1683,7 @@ commands:
   ls | requests | accept C | decline C | block C
   new ADDRESS... [--name N] | send C|ADDRESS [--reply ID] | react C MSG_ID EMOJI | name C
   read C [--since N] [--limit N] [--follow] [--offline] | sync | wait [--timeout N]
-  members C | add C ADDRESS... | remove C ADDRESS... | leave C
+  members C | add C ADDRESS... | remove C ADDRESS... | remove-stale C | leave C
   verify ADDRESS [--mark] [--accept-new-identity] | identity
   devices | approve DEVICE_ID KEY [--label L] | revoke DEVICE_ID
   serve                     JSON lines on standard input/output (hearth-cli's interactive and watch)

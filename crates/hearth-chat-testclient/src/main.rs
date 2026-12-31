@@ -688,8 +688,15 @@ fn run(args: Vec<String>) -> Res<i32> {
                 // set up again with a new identity: the account's devices the relay still holds that the new list does
                 // not name are removed (docs/format-v1.md section 8.5)
                 let devs = api.ok("GET", "/chat/devices", Some(&id), None)?;
-                let ids: Vec<String> =
-                    devs["items"].as_array().into_iter().flatten().filter_map(|d| d["device_id"].as_str().map(String::from)).collect();
+                // the relay answers {"devices": [...]} (revoked ones with revoked_at); the stub of old {"items": [...]}
+                let ids: Vec<String> = devs["devices"]
+                    .as_array()
+                    .or(devs["items"].as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter(|d| d["revoked_at"].is_null() && !d["revoked"].as_bool().unwrap_or(false))
+                    .filter_map(|d| d["device_id"].as_str().map(String::from))
+                    .collect();
                 for old in st.device.stale_own_devices(&ids) {
                     api.ok("DELETE", &format!("/chat/devices/{old}"), Some(&id), None)?;
                     println!("removed-device {old}: this account's device from before, not on the new signed list");

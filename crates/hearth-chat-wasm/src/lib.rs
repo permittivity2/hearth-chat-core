@@ -101,6 +101,19 @@ pub struct ChatClient {
     dev: Device,
 }
 
+/// The device ids of a `chat-devices` answer (`{"devices": [...]}` from the relay, `{"items": [...]}`, or a plain list of
+/// ids or device objects), revoked ones (`revoked_at` set, or `revoked: true`) left out.
+fn relay_device_ids(v: Value) -> Option<Vec<String>> {
+    let list = v.get("devices").or_else(|| v.get("items")).cloned().unwrap_or(v);
+    Some(
+        list.as_array()?
+            .iter()
+            .filter(|d| d.get("revoked_at").is_none_or(|r| r.is_null()) && !d.get("revoked").and_then(|r| r.as_bool()).unwrap_or(false))
+            .filter_map(|d| d.as_str().map(String::from).or_else(|| d.get("device_id").and_then(|x| x.as_str()).map(String::from)))
+            .collect(),
+    )
+}
+
 fn outgoing_commit(o: &Outgoing) -> Value {
     json!({
         "epoch": o.epoch,
@@ -348,14 +361,7 @@ impl ChatClient {
     /// answer, or a JSON list of ids), the ones not on the new signed list -- remove each with `chat-device-remove`.
     /// Answers a JSON list of device ids.
     pub fn stale_own_devices(&self, devices_json: &str) -> Res<String> {
-        let v = parse(devices_json)?;
-        let list = v.get("items").cloned().unwrap_or(v);
-        let ids: Vec<String> = list
-            .as_array()
-            .ok_or("a list of devices")?
-            .iter()
-            .filter_map(|d| d.as_str().map(String::from).or_else(|| d["device_id"].as_str().map(String::from)))
-            .collect();
+        let ids = relay_device_ids(parse(devices_json)?).ok_or("a list of devices")?;
         Ok(json!(self.dev.stale_own_devices(&ids)).to_string())
     }
     /// Members of a conversation whose account's current list does not name them (JSON list of {address, device_id}).

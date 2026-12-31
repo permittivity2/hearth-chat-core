@@ -61,7 +61,9 @@ given by a \fBtoken\fR line under \fBserve\fR. It is kept in memory only and nev
 \fBsetup\fR [\fB\-\-label\fR \fIL\fR] [\fB\-\-join\fR] [\fB\-\-window\fR \fIW\fR] [\fB\-\-wipe\-after\fR \fIN\fR|off]
 Make this terminal a device: the passcode is set, the device registered, key packages uploaded. The account's first
 device makes its identity key and publishes the signed device list; with \fB\-\-join\fR a further device prints the
-\fBapprove\fR line to run on a device that is set up already. The unlock window defaults to every open (the passcode
+\fBapprove\fR line to run on a device that is set up already. Setting chat up again without \fB\-\-join\fR (a new
+identity: the old devices' passcode or files are gone) removes the account's devices of the earlier setup from the
+realm, each named in a \fBremoved\-device\fR line. The unlock window defaults to every open (the passcode
 each time); \fB\-\-window daily\fR or \fBweekly\fR, or \fBlock\-settings\fR later, keeps an unlock longer.
 .TP
 \fBstatus\fR | \fBunlock\fR | \fBlock\fR | \fBlock\-settings\fR | \fBpasscode\-change\fR
@@ -86,8 +88,12 @@ Print a conversation from this device's store (after a sync), marking it read; \
 \fBsync\fR | \fBwait\fR [\fB\-\-timeout\fR \fIN\fR]
 Fetch what is new; \fBwait\fR holds a long poll first.
 .TP
-\fBmembers\fR \fIC\fR | \fBadd\fR \fIC ADDRESS\fR... | \fBremove\fR \fIC ADDRESS\fR... | \fBleave\fR \fIC\fR | \fBname\fR \fIC\fR
-The group's people; the name is read from standard input and travels encrypted.
+\fBmembers\fR \fIC\fR | \fBadd\fR \fIC ADDRESS\fR... | \fBremove\fR \fIC ADDRESS\fR... | \fBremove\-stale\fR \fIC\fR | \fBleave\fR \fIC\fR | \fBname\fR \fIC\fR
+The group's people; the name is read from standard input and travels encrypted. \fBmembers\fR shows the devices each
+person's signed device list names; a device left over from before its owner set chat up again is shown apart (an
+old device), and \fBremove\-stale\fR takes every such device out of the conversation. Starting or adding to a
+conversation leaves such devices out and says so (\fI<address> has an old device that was left out\fR); a person
+with no current device at all is refused (\fI<address> has not set chat up again on any current device\fR).
 .TP
 \fBverify\fR \fIADDRESS\fR [\fB\-\-mark\fR] [\fB\-\-accept\-new\-identity\fR]
 The 60-digit safety number with a person and its QR payload (\fBhcsn1:\fR and the digits). Compare it with theirs;
