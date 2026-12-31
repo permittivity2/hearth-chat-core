@@ -42,7 +42,7 @@ pub const ALPHA_NOTICE: &str =
     "Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice.";
 
 /// What `setup` says before anything else (never silenced).
-pub const ALPHA_SETUP: &str = "Hearth Chat is alpha software. Before you set it up:
+pub const ALPHA_SETUP: &str = "What alpha means here, before you set it up:
   - Messages are end-to-end encrypted: the realm's server only ever holds ciphertext it cannot read.
   - On this device they are encrypted again under your chat passcode. If you forget the passcode, the messages on this
     device are lost: the server cannot recover them, and there is no recovery key yet.
@@ -1731,10 +1731,11 @@ fn main2(argv: Vec<String>) -> R<i32> {
         new_passcode_file: g.get("--new-passcode-file").map(PathBuf::from),
         text: None,
     };
+    if alpha_notice(&cmd, json_mode) {
+        eprintln!("{ALPHA_NOTICE}");
+    }
     if cmd == "setup" {
         eprintln!("{ALPHA_SETUP}");
-    } else if alpha_notice(&cmd, json_mode) {
-        eprintln!("{ALPHA_NOTICE}");
     }
     let mut slot: Option<State> = None;
     if cmd == "serve" {
