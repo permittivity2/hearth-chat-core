@@ -623,16 +623,16 @@ impl Device {
         let processed = ProcessedWelcome::new_from_welcome(&self.provider, &join_config(), w).map_err(mls)?;
         let gid = processed.unverified_group_info().group_id().as_slice().to_vec();
         let new_epoch = processed.unverified_group_info().epoch().as_u64();
-        // Welcomed back into a conversation this device was removed from (or left): the old, inactive state is
-        // replaced -- only by a later epoch, and never while this device is still an active member.
+        // Welcomed back into a conversation this device has state of: removed (or left) and now added again -- also
+        // when it was removed AND added back while away, so it never saw the removal and its state still looks active.
+        // The old state is replaced only by a LATER epoch (an equal or older one is a replay), and only by a Welcome
+        // that decrypted with one of this device's own key packages (above, by HPKE: a relay cannot make one) and
+        // whose group info verifies (below); if anything after this fails, the device's storage is put back.
         let known = self.known_accounts();
         let replacing = match self.groups.get_mut(&gid) {
             None => false,
-            Some(old) if old.is_active() => {
-                return Err(CoreError::Refused("a Welcome into a conversation this device is still a member of".into()))
-            }
             Some(old) if old.epoch().as_u64() >= new_epoch => {
-                return Err(CoreError::Refused("a Welcome older than this device's last state of the conversation".into()))
+                return Err(CoreError::Refused("a Welcome not later than this device's state of the conversation (a replay)".into()))
             }
             Some(old) => {
                 old.delete(self.provider.storage()).map_err(mls)?;

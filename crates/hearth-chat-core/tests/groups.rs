@@ -743,33 +743,74 @@ fn leave_then_readded_then_messages() {
 }
 
 #[test]
-fn a_refused_welcome_does_not_consume_the_key_package() {
+fn removed_while_away_readded_while_away_then_the_device_syncs() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    ann.add(&mut r, &g, "cat@example.com");
+    bob.sync(&r);
+    cat.sync(&r);
+    let bob_epoch = bob.dev.epoch(&g).unwrap();
+    // bob is away: ann removes him, they talk, ann adds him back
+    let o = ann.dev.remove_account(&g, "bob@example.com").unwrap();
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    ann.say(&mut r, &g, "while bob was away").unwrap();
+    r.upload(&bob.dev, 1);
+    ann.add(&mut r, &g, "bob@example.com");
+    cat.sync(&r);
+    // bob comes back: the relay hands him only the new Welcome (he never sees the removal); his state still looks
+    // active at the old epoch, the Welcome is later: he is welcomed back
+    let welcome = r.welcomes.iter().rev().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
+    assert!(bob.dev.is_active(&g).unwrap());
+    assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { .. })));
+    assert!(bob.dev.epoch(&g).unwrap() > bob_epoch);
+    bob.cursor = welcome.seq;
+    ann.say(&mut r, &g, "welcome back").unwrap();
+    cat.say(&mut r, &g, "hi again").unwrap();
+    bob.sync(&r);
+    assert!(bob.read.contains(&"welcome back".to_string()) && bob.read.contains(&"hi again".to_string()));
+    assert!(!bob.read.contains(&"while bob was away".to_string()));
+    bob.say(&mut r, &g, "back").unwrap();
+    ann.sync(&r);
+    cat.sync(&r);
+    assert!(ann.read.contains(&"back".to_string()) && cat.read.contains(&"back".to_string()));
+    // the same Welcome again (a replay: not later than his state now) is refused and changes nothing
+    let e = bob.dev.epoch(&g).unwrap();
+    assert!(bob.dev.ingest_one(&welcome).is_err());
+    assert_eq!(bob.dev.epoch(&g).unwrap(), e);
+    assert!(bob.dev.is_active(&g).unwrap());
+}
+
+#[test]
+fn a_garbled_later_welcome_changes_nothing_and_keeps_the_key_package() {
     let (mut r, mut ann, mut bob, g) = pair();
     let _cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
     ann.add(&mut r, &g, "cat@example.com");
     bob.sync(&r);
-    // ann removes bob, then adds him back at once; bob has not seen the removal yet
+    // a later Welcome for bob (removed and re-added while away), damaged on the way: the last byte is the tag of the
+    // encrypted group info, which OpenMLS opens only after it has deleted the key package
     let o = ann.dev.remove_account(&g, "bob@example.com").unwrap();
-    let removal = r.commit(&ann.id(), &o).unwrap();
+    r.commit(&ann.id(), &o).unwrap();
     ann.dev.commit_accepted(&g).unwrap();
     r.upload(&bob.dev, 1);
     ann.add(&mut r, &g, "bob@example.com");
     let welcome = r.welcomes.iter().rev().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
-    // a server reorders: the new Welcome before the removal. bob is still an active member, so it is refused --
-    // and the join's changes (the key package deleted by OpenMLS) are rolled back
-    assert!(matches!(bob.dev.ingest_one(&welcome), Err(CoreError::Refused(_))));
-    assert!(bob.dev.is_active(&g).unwrap(), "nothing changed");
-    // the removal, then the same Welcome again: it joins (the key package was not lost)
-    let removal_item = r.log.iter().find(|i| i.seq == removal).unwrap().clone();
-    assert!(matches!(bob.dev.ingest_one(&removal_item), Ok(Event::Commit { removed_me: true, .. })));
+    let before = (bob.dev.epoch(&g).unwrap(), bob.dev.epoch_authenticator(&g).unwrap(), bob.dev.save());
+    let mut garbled = welcome.clone();
+    *garbled.body.last_mut().unwrap() ^= 1;
+    assert!(bob.dev.ingest_one(&garbled).is_err());
+    assert_eq!(bob.dev.epoch(&g).unwrap(), before.0, "nothing changed");
+    assert_eq!(bob.dev.epoch_authenticator(&g).unwrap(), before.1);
+    assert_eq!(bob.dev.save(), before.2, "the saved state is byte for byte the same (the key package is still there)");
+    // a Welcome the relay made up (another device's Welcome, or random bytes) changes nothing either
+    let mut forged = welcome.clone();
+    forged.body = vec![0u8; 400];
+    assert!(bob.dev.ingest_one(&forged).is_err());
+    assert_eq!(bob.dev.save(), before.2);
+    // the intact Welcome then joins: the key package was not lost
     assert!(matches!(bob.dev.ingest_one(&welcome), Ok(Event::Joined { .. })));
-    assert!(bob.dev.is_active(&g).unwrap());
-    ann.say(&mut r, &g, "after the reorder").unwrap();
     bob.cursor = welcome.seq;
+    ann.say(&mut r, &g, "after the damaged one").unwrap();
     bob.sync(&r);
-    assert!(bob.read.contains(&"after the reorder".to_string()));
-    // a replayed older Welcome (the first one) is refused and changes nothing
-    let first = r.welcomes.iter().find(|(d, _)| *d == bob.id()).unwrap().1.clone();
-    assert!(bob.dev.ingest_one(&first).is_err());
-    assert!(bob.dev.is_active(&g).unwrap());
+    assert!(bob.read.contains(&"after the damaged one".to_string()));
 }

@@ -146,10 +146,12 @@ posts, in clear for the server, `added_devices` and `removed_devices` (device id
   old epoch with 409) and the leaver proposes again. Only removals are proposed in format v1: a proposal of another
   kind is ignored, not kept.
 - A removed device receives the commit that removed it (so it learns it), and nothing after it.
-- **Added back (revision M1, 2026-12-31):** a device that was removed from (or left) a conversation keeps its old,
-  inactive state until it forgets it. A later Welcome into the **same group id** replaces that state when the
-  Welcome's epoch is later than the old state's; a Welcome into a conversation the device is still an active member
-  of, or one not later than its old state, is refused.
+- **Added back (revision M1, 2026-12-31):** a device that was removed from (or left) a conversation keeps its old
+  state until it forgets it. A later Welcome into the **same group id** replaces that state when the Welcome's epoch is
+  later than the device's state -- also when that state still looks **active**: a device removed and added back while
+  it was away receives only the new Welcome, never the removal. A Welcome whose epoch is not later is a replay and is
+  refused. Only a Welcome that opens with one of this device's own key packages (HPKE) and whose group info verifies
+  can replace anything; a relay cannot make one, and a damaged one changes nothing (below).
 - **A failed join changes nothing:** OpenMLS deletes the key package it used before a join can still fail (a refused
   Welcome, a replaced state, too many people). The reference core puts the device's storage back as it was on any
   failed join, so the key package stays usable and a correct Welcome (for example the same one, after the removal it
