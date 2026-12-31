@@ -653,6 +653,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "hearth-chat-cli"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hearth-chat-core",
+ "hearth-chat-store",
+ "libc",
+ "rustls",
+ "rustls-pki-types",
+ "serde_json",
+ "ureq",
+ "webpki-roots 0.26.11",
+ "zeroize",
+]
+
+[[package]]
 name = "hearth-chat-core"
 version = "0.1.0"
 dependencies = [

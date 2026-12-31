@@ -1,0 +1,13 @@
+# bash completion for hearth-chat (the commands and the options; conversation ids are not completed)
+_hearth_chat() {
+    local cur=${COMP_WORDS[COMP_CWORD]}
+    local cmds="setup status unlock lock lock-settings passcode-change ls requests accept decline block new send react name read sync wait members add remove leave verify identity devices approve revoke serve"
+    local opts="--json --realm --account --api --data-dir --token-fd --passcode-fd --passcode-file --new-passcode-fd --new-passcode-file --ca --version --help --label --join --window --wipe-after --name --reply --since --limit --follow --offline --mark --accept-new-identity --timeout"
+    case ${COMP_WORDS[COMP_CWORD-1]} in
+        --window) COMPREPLY=($(compgen -W "every-open daily weekly" -- "$cur")); return;;
+        --wipe-after) COMPREPLY=($(compgen -W "off 5 10 20" -- "$cur")); return;;
+        --passcode-file|--new-passcode-file|--ca|--data-dir) COMPREPLY=($(compgen -f -- "$cur")); return;;
+    esac
+    if [[ $cur == -* ]]; then COMPREPLY=($(compgen -W "$opts" -- "$cur")); else COMPREPLY=($(compgen -W "$cmds" -- "$cur")); fi
+}
+complete -F _hearth_chat hearth-chat

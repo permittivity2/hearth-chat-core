@@ -1,0 +1,32 @@
+[package]
+name = "hearth-chat-cli"
+description = "hearth-chat: the Hearth Chat client for the terminal (hearth-chat-core over the realm's API; an encrypted store per profile; the app lock)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+publish = false
+
+[[bin]]
+name = "hearth-chat"
+path = "src/main.rs"
+
+[features]
+default = []
+# tests only, never in a shipped build: HEARTH_CHAT_TEST_BOOT_ID_FILE replaces the kernel's boot id (the restart rule's
+# proof in the sandbox end-to-end script); `hearth-chat --version` says "test hooks" when it is on
+test-hooks = []
+
+[dependencies]
+hearth-chat-core = { workspace = true }
+hearth-chat-store = { workspace = true }
+zeroize = "1.8"
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "0.26"
+serde_json = "1"
+base64 = "0.22"
+libc = "0.2"

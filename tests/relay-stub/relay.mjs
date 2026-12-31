@@ -72,6 +72,10 @@ export function createRelay() {
     if (method === 'GET' && p === '/chat/devices') {
       return ok({ items: accountDevices(me).map((id) => ({ device_id: id, ...devices.get(id), current: id === devId })) });
     }
+    if ((m = p.match(/^\/chat\/requests\/([A-Za-z0-9_-]+)\/(accept|decline|block)$/)) && method === 'POST') {
+      // the account's answer to a message request (the real relay ends a decline's delivery; the stub only answers)
+      return ok({ group_id: m[1], state: m[2] === 'accept' ? 'member' : m[2] + 'd' });
+    }
     if ((m = p.match(/^\/chat\/devices\/([A-Za-z0-9_-]+)$/)) && method === 'DELETE') {
       const d = devices.get(m[1]);
       if (!d || d.account !== me) return err(404, 'no such device');

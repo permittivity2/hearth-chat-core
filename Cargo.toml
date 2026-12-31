@@ -7,6 +7,7 @@ members = [
     "crates/hearth-chat-ffi",
     "crates/hearth-chat-wasm",
     "crates/hearth-chat-testclient",
+    "crates/hearth-chat-cli",
 ]
 
 [workspace.package]
