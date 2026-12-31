@@ -61,9 +61,9 @@ t ann sync; has "text=hello ann" && ok "ann reads bob" || bad "ann read"
 tc bob2 init --address bob@example.com --label tablet --join >"$W/o"
 APPROVE=$(awk '/^pending /{print $2" "$3; exit}' "$W/o" | sed 's/key=//')
 [ -n "$APPROVE" ] && ok "bob's tablet waits for approval" || bad "pending"
-G2=$(tc ann create bob@example.com 2>&1 | tee "$W/o" | awk '/^group /{print $2}')
-grep -q "^refused untrusted device: bob@example.com's signed device list does not name" "$W/o" && ok "a device off the signed list is refused (no conversation made)" || bad "ghost refused: $(cat "$W/o")"
-[ -z "$G2" ] || bad "a conversation was made with a ghost"
+t ann create bob@example.com; G2=$(awk '/^group /{print $2}' "$W/o")
+has "^skipped .*: not on their account's signed device list" && [ -n "$G2" ] && ok "a device off the signed list is skipped, the conversation made with bob's listed device" || bad "unlisted skipped: $(cat "$W/o")"
+has "devices=[^ ,]*$" && ok "only one of bob's devices was added" || bad "added: $(cat "$W/o")"
 
 # bob's phone approves the tablet: a new signed list, and the tablet added to bob's conversations
 tc bob approve $APPROVE --label tablet >"$W/o"
@@ -104,6 +104,16 @@ B=$(tc bob verify ann@example.com | awk '/^safety ann/{ $1=$2=""; print }')
 t cat settings --who known; has 'who_may_start="known"' && ok "cat: only people she knows" || bad "settings"
 t dan lookup cat@example.com; has 'accepts=false' && ok "lookup says cat does not accept dan" || bad "lookup"
 t dan create cat@example.com 2>&1; has "^refused cat@example.com" && ok "the claim refuses dan" || bad "refused claim"
+
+# bob sets chat up again with a new identity (a reinstall): his old devices stay registered until his new device
+# removes them; meanwhile others skip them, and a chat with him works
+mk bobnew bob@example.com 'pin:918273'
+t bobnew init --address bob@example.com --label reinstall
+has "^removed-device " && ok "the new setup removes bob's old devices from the relay" || bad "stale removal: $(cat "$W/o")"
+t dan create bob@example.com; G3=$(awk '/^group /{print $2}' "$W/o")
+[ -n "$G3" ] && ! has "^refused" && ok "a chat with bob after his new setup works" || bad "after re-setup: $(cat "$W/o")"
+tc dan send "$G3" "hello again bob" >/dev/null
+t bobnew sync; has "text=hello again bob" && ok "bob's new device reads it" || bad "bobnew read: $(cat "$W/o")"
 
 # the canary: on the clients (in their encrypted transcripts), in none of the files on disk
 t bob transcript; has "$CANARY" && ok "the canary reached bob (his encrypted transcript)" || bad "transcript"
