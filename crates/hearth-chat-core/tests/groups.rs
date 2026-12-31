@@ -388,7 +388,7 @@ fn key_packages_and_their_refusals() {
 }
 
 #[test]
-fn a_ghost_device_made_by_the_server_is_refused() {
+fn a_ghost_device_made_by_the_server_is_never_added() {
     let mut r = Relay::default();
     let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 1);
     let _bob = Client::new(&mut r, "bob@example.com", "bob-device-000000000000", 1);
@@ -399,12 +399,18 @@ fn a_ghost_device_made_by_the_server_is_refused() {
     ann.fetch(&r, &["bob@example.com".into()]);
     let entries = r.claim("bob@example.com");
     assert_eq!(entries.len(), 2, "the server's claim answers both");
-    let e = ann.dev.create(&entries).unwrap_err();
-    assert_eq!(
-        e,
-        CoreError::Untrusted(DeviceProblem::NotListed { address: "bob@example.com".into(), device_id: "ghost-device-0000000000".into() })
-    );
-    assert!(ann.dev.groups().is_empty(), "nothing was started");
+    // the ghost is not on bob's signed list: it is left out (like a stale device), the conversation is made with bob's
+    // real device only
+    let o = ann.dev.create(&entries).unwrap();
+    assert_eq!(o.skipped, vec!["ghost-device-0000000000".to_string()]);
+    assert_eq!(o.added, vec!["bob-device-000000000000".to_string()]);
+    assert!(!ann.dev.members(&o.group_id).unwrap().iter().any(|m| m.device_id == "ghost-device-0000000000"), "the ghost is no member");
+    // the ghost alone: bob has no current device in that claim -- refused, naming bob
+    r.upload(&ghost, 1);
+    let only_ghost = r.claim("bob@example.com");
+    let e = ann.dev.create(&only_ghost).unwrap_err();
+    assert_eq!(e, CoreError::NoCurrentDevice("bob@example.com".into()));
+    assert!(e.to_string().contains("set chat up again"));
     // the same device id with a key the list does not name (a key package swapped by the server)
     let swapped = Device::new("bob@example.com", "bob-device-000000000000").unwrap();
     let kp = swapped.key_packages(1, false).unwrap().remove(0);
@@ -439,11 +445,9 @@ fn a_stale_device_list_cannot_bring_a_removed_device_back() {
     let e = ann.dev.trust_mut().update("bob@example.com", &r.identity("bob@example.com"), NOW).unwrap_err();
     assert!(matches!(e, CoreError::Refused(ref w) if w.contains("stale")), "{e}");
     r.upload(&laptop, 1);
-    let e = ann.dev.create(&r.claim("bob@example.com")).unwrap_err();
-    assert!(
-        matches!(e, CoreError::Untrusted(DeviceProblem::NotListed { ref device_id, .. }) if device_id == "bob-laptop-000000000000"),
-        "{e}"
-    );
+    let o = ann.dev.create(&r.claim("bob@example.com")).unwrap();
+    assert_eq!(o.skipped, vec!["bob-laptop-000000000000".to_string()], "the revoked laptop is left out");
+    assert!(!ann.dev.members(&o.group_id).unwrap().iter().any(|m| m.device_id == "bob-laptop-000000000000"));
 }
 
 #[test]
@@ -813,4 +817,70 @@ fn a_garbled_later_welcome_changes_nothing_and_keeps_the_key_package() {
     ann.say(&mut r, &g, "after the damaged one").unwrap();
     bob.sync(&r);
     assert!(bob.read.contains(&"after the damaged one".to_string()));
+}
+
+#[test]
+fn an_account_set_up_again_with_a_new_identity() {
+    let mut r = Relay::default();
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 3);
+    let mut bob_old = Client::new(&mut r, "bob@example.com", "bob-old-device-00000000", 3);
+    // ann and bob talk with bob's old phone
+    let g_old = ann.start(&mut r, &["bob@example.com"]);
+    bob_old.sync(&r);
+    // bob reinstalls: a new device, a NEW identity key and list; the old device stays registered on the relay with
+    // its key packages (nobody removed it)
+    let mut bob = Client::new(&mut r, "bob@example.com", "bob-new-device-00000000", 3);
+    // his new device lists the relay's devices of his account and finds the old one to remove
+    let relay_devices = vec![bob_old.id(), bob.id()];
+    assert_eq!(bob.dev.stale_own_devices(&relay_devices), vec![bob_old.id()]);
+    // a third party who never met bob starts a chat: the old device is skipped, it works
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 3);
+    cat.fetch(&r, &["bob@example.com".into()]);
+    let entries = r.claim("bob@example.com");
+    assert_eq!(entries.len(), 2, "the relay still hands out the old device's key package");
+    let o = cat.dev.create(&entries).unwrap();
+    assert_eq!(o.skipped, vec![bob_old.id()]);
+    assert_eq!(o.added, vec![bob.id()]);
+    r.create(&cat.id(), &o);
+    let g = o.group_id.clone();
+    bob.sync(&r);
+    cat.say(&mut r, &g, "hello new bob").unwrap();
+    bob.sync(&r);
+    assert_eq!(bob.read, vec!["hello new bob"]);
+    bob.say(&mut r, &g, "hello cat").unwrap();
+    cat.sync(&r);
+    assert_eq!(cat.read, vec!["hello cat"]);
+    assert!(r.changes(&bob_old.id(), 0).iter().all(|i| i.group_id != g), "the old device gets nothing of it");
+    // ann knew bob's OLD identity: the new list is an identity change she accepts; then a new chat works too
+    assert_eq!(
+        ann.dev.trust_mut().update("bob@example.com", &r.identity("bob@example.com"), NOW),
+        Err(CoreError::IdentityChanged("bob@example.com".into()))
+    );
+    ann.dev.trust_mut().accept_identity_change("bob@example.com", &r.identity("bob@example.com"), NOW).unwrap();
+    let o2 = ann.dev.create(&r.claim("bob@example.com")).unwrap();
+    assert_eq!(o2.skipped, vec![bob_old.id()]);
+    r.create(&ann.id(), &o2);
+    bob.sync(&r);
+    ann.say(&mut r, &o2.group_id, "welcome back bob").unwrap();
+    bob.sync(&r);
+    assert!(bob.read.contains(&"welcome back bob".to_string()));
+    // in the OLD conversation, bob's old device is now stale for ann: hidden from her view, and she removes it
+    assert_eq!(ann.dev.stale_members(&g_old).unwrap().iter().map(|m| m.device_id.clone()).collect::<Vec<_>>(), vec![bob_old.id()]);
+    assert!(!ann.dev.listed_members(&g_old).unwrap().iter().any(|m| m.device_id == bob_old.id()));
+    let rm = ann.dev.remove_stale(&g_old).unwrap().unwrap();
+    assert_eq!(rm.removed, vec![bob_old.id()]);
+    r.commit(&ann.id(), &rm).unwrap();
+    ann.dev.commit_accepted(&g_old).unwrap();
+    assert!(ann.dev.remove_stale(&g_old).unwrap().is_none());
+    // a swapped key on bob's LISTED new device is still refused (an attack, not staleness)
+    let swapped = Device::new("bob@example.com", &bob.id()).unwrap();
+    let kp = swapped.key_packages(1, false).unwrap().remove(0);
+    let e = cat.dev.create(&[DirectoryEntry { address: "bob@example.com".into(), device_id: bob.id(), key_package: kp }]).unwrap_err();
+    assert!(matches!(e, CoreError::Untrusted(DeviceProblem::KeyMismatch { .. })), "{e}");
+    // and a claim with only the old device: bob has no current device -- the error names him
+    let only_old: Vec<DirectoryEntry> = {
+        r.upload(&bob_old.dev, 1);
+        r.claim("bob@example.com").into_iter().filter(|e| e.device_id == bob_old.id()).collect()
+    };
+    assert_eq!(cat.dev.create(&only_old).unwrap_err(), CoreError::NoCurrentDevice("bob@example.com".into()));
 }

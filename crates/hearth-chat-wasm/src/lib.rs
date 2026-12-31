@@ -108,6 +108,8 @@ fn outgoing_commit(o: &Outgoing) -> Value {
         "added_devices": o.added,
         "removed_devices": o.removed,
         "welcomes": o.added.iter().map(|d| json!({"device_id": d, "body": b64(o.welcome.as_deref().unwrap_or(&[]))})).collect::<Vec<_>>(),
+        // informative, for the page (the relay ignores it): claimed devices left out as not on their account's list
+        "skipped_devices": o.skipped,
     })
 }
 
@@ -230,7 +232,8 @@ impl ChatClient {
         let es_: Vec<DirectoryEntry> = entries(claim_answer)?.into_iter().filter(|e| e.device_id != me).collect();
         let o = self.dev.create(&es_).map_err(es)?;
         let c = outgoing_commit(&o);
-        Ok(json!({"group_id": gid_text(&o.group_id), "epoch": o.epoch, "devices": o.added, "welcomes": c["welcomes"]}).to_string())
+        Ok(json!({"group_id": gid_text(&o.group_id), "epoch": o.epoch, "devices": o.added, "welcomes": c["welcomes"], "skipped_devices": o.skipped})
+            .to_string())
     }
     /// Add the claimed devices not yet in the conversation: the body of `chat-commit`.
     pub fn add(&mut self, group_id: &str, claim_answer: &str) -> Res<String> {
@@ -332,10 +335,39 @@ impl ChatClient {
             let info = self.dev.info(&g).map_err(es)?;
             out.push(json!({
                 "group_id": gid_text(&g), "epoch": self.dev.epoch(&g).map_err(es)?, "name": info.name, "request": info.request,
-                "active": self.dev.is_active(&g).map_err(es)?, "members": ids(&self.dev.members(&g).map_err(es)?),
+                "active": self.dev.is_active(&g).map_err(es)?,
+                // the local view: members vouched for by their account's list (stale and untrusted ones left out)
+                "members": ids(&self.dev.listed_members(&g).map_err(es)?),
+                "all_members": ids(&self.dev.members(&g).map_err(es)?),
+                "stale_devices": ids(&self.dev.stale_members(&g).map_err(es)?),
             }));
         }
         Ok(Value::Array(out).to_string())
+    }
+    /// After setting chat up again with a new identity: of this account's devices the relay holds (`chat-devices`
+    /// answer, or a JSON list of ids), the ones not on the new signed list -- remove each with `chat-device-remove`.
+    /// Answers a JSON list of device ids.
+    pub fn stale_own_devices(&self, devices_json: &str) -> Res<String> {
+        let v = parse(devices_json)?;
+        let list = v.get("items").cloned().unwrap_or(v);
+        let ids: Vec<String> = list
+            .as_array()
+            .ok_or("a list of devices")?
+            .iter()
+            .filter_map(|d| d.as_str().map(String::from).or_else(|| d["device_id"].as_str().map(String::from)))
+            .collect();
+        Ok(json!(self.dev.stale_own_devices(&ids)).to_string())
+    }
+    /// Members of a conversation whose account's current list does not name them (JSON list of {address, device_id}).
+    pub fn stale_members(&self, group_id: &str) -> Res<String> {
+        Ok(ids(&self.dev.stale_members(&gid_bytes(group_id)?).map_err(es)?).to_string())
+    }
+    /// Commit the removal of the stale members: a `chat-commit` body, or "null".
+    pub fn remove_stale(&mut self, group_id: &str) -> Res<String> {
+        Ok(match self.dev.remove_stale(&gid_bytes(group_id)?).map_err(es)? {
+            Some(o) => outgoing_commit(&o).to_string(),
+            None => "null".into(),
+        })
     }
     pub fn accept(&mut self, group_id: &str) -> Res<()> {
         self.dev.accept(&gid_bytes(group_id)?).map_err(es)

@@ -58,6 +58,9 @@ pub struct Outgoing {
     /// The device ids added and removed, in clear for the server (each member's client checks them against the commit).
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// Devices the key-package claim handed out that are NOT on their account's current signed list (a device left
+    /// over from before the person set chat up again, or one never approved): left out, not an error. Never posted.
+    pub skipped: Vec<String>,
 }
 
 /// A proposal, ready to post (`chat-proposal`): the epoch it was made at and the bytes.
@@ -309,6 +312,87 @@ impl Device {
         Ok(kp)
     }
 
+    /// Sort the claim's entries (`chat-keypackages-claim`) before a create or an add:
+    /// - a key package that does not verify, or names another device than the directory said: refused (an error);
+    /// - a device its account's signed list names with ANOTHER key: refused (a swapped key is an attack);
+    /// - no list known for the address: refused with `NoList` (fetch `chat-identity` first);
+    /// - a device the list does not name: **skipped** (a device left over from before the person set chat up again,
+    ///   or one not approved yet: stale, not an attack -- it is simply never added);
+    /// - an account (other than this one) left with no device at all: [`CoreError::NoCurrentDevice`].
+    ///
+    /// Answers the key packages and entries kept, and the device ids skipped.
+    fn screen(&self, entries: &[DirectoryEntry]) -> Result<(Vec<KeyPackage>, Vec<DirectoryEntry>, Vec<String>)> {
+        let (mut kps, mut kept, mut skipped) = (vec![], vec![], vec![]);
+        for e in entries {
+            let kp = self.verify_key_package(e)?;
+            match self.trust.check_device(&e.address, &e.device_id, kp.leaf_node().signature_key().as_slice()) {
+                Ok(()) => {
+                    kps.push(kp);
+                    kept.push(e.clone());
+                }
+                Err(DeviceProblem::NotListed { device_id, .. }) => skipped.push(device_id),
+                Err(p) => return Err(CoreError::Untrusted(p)),
+            }
+        }
+        let asked: BTreeSet<String> = entries.iter().map(|e| e.address.trim().to_lowercase()).collect();
+        for a in asked {
+            if a != self.identity.address && !kept.iter().any(|e| e.address.trim().to_lowercase() == a) {
+                return Err(CoreError::NoCurrentDevice(a));
+            }
+        }
+        Ok((kps, kept, skipped))
+    }
+
+    /// The devices of THIS account the relay still holds (`chat-devices`) that are not on its current signed list:
+    /// after setting chat up again with a new identity, remove each with `chat-device-remove` (docs/format-v1.md
+    /// section 8.5). This device itself is never among them.
+    pub fn stale_own_devices(&self, relay_device_ids: &[String]) -> Vec<String> {
+        let listed: Vec<String> =
+            self.trust.get(&self.identity.address).map(|k| k.list.devices.iter().map(|d| d.id.clone()).collect()).unwrap_or_default();
+        relay_device_ids.iter().filter(|d| **d != self.identity.device_id && !listed.contains(d)).cloned().collect()
+    }
+
+    /// The conversation's members as this device shows them: every member except those its account's signed list
+    /// does not name (stale) or names with another key (untrusted). A member whose account's list is not known yet
+    /// stays (fetch it, then ask again).
+    pub fn listed_members(&self, gid: &[u8]) -> Result<Vec<DeviceIdentity>> {
+        let g = self.group(gid)?;
+        let mut out = vec![];
+        for m in g.members() {
+            let id = identity_of(&m.credential)?;
+            match self.trust.check_device(&id.address, &id.device_id, &m.signature_key) {
+                Ok(()) | Err(DeviceProblem::NoList(_)) => out.push(id),
+                Err(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Members whose account's current signed list does not name them (stale: left over from before the person set
+    /// chat up again). Any member may commit their removal ([`Device::remove_stale`]).
+    pub fn stale_members(&self, gid: &[u8]) -> Result<Vec<DeviceIdentity>> {
+        let g = self.group(gid)?;
+        let mut out = vec![];
+        for m in g.members() {
+            let id = identity_of(&m.credential)?;
+            if id.device_id != self.identity.device_id
+                && matches!(self.trust.check_device(&id.address, &id.device_id, &m.signature_key), Err(DeviceProblem::NotListed { .. }))
+            {
+                out.push(id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Commit the removal of the stale members (`None` when there are none).
+    pub fn remove_stale(&mut self, gid: &[u8]) -> Result<Option<Outgoing>> {
+        let ids: Vec<String> = self.stale_members(gid)?.into_iter().map(|m| m.device_id).collect();
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        self.remove(gid, &ids).map(Some)
+    }
+
     fn credential(&self) -> CredentialWithKey {
         CredentialWithKey {
             credential: BasicCredential::new(self.identity.to_bytes()).into(),
@@ -403,7 +487,8 @@ impl Device {
     /// the device ids added. The conversation is this device's at once: nobody else can race a commit into a group
     /// nobody else knows yet.
     pub fn create(&mut self, entries: &[DirectoryEntry]) -> Result<Outgoing> {
-        let kps = entries.iter().map(|e| self.verify_listed_key_package(e)).collect::<Result<Vec<_>>>()?;
+        let (kps, entries, skipped) = self.screen(entries)?;
+        let entries = &entries[..];
         if kps.is_empty() {
             return Err(CoreError::Refused("a conversation needs someone to talk to".into()));
         }
@@ -426,6 +511,7 @@ impl Device {
             welcome: Some(welcome.to_bytes().map_err(mls)?),
             added: ids(&added),
             removed: ids(&removed),
+            skipped,
         };
         self.groups.insert(gid.to_vec(), g);
         self.info.insert(gid.to_vec(), GroupInfo::default());
@@ -441,6 +527,7 @@ impl Device {
             welcome: welcome.map(|w| w.to_bytes().map_err(mls)).transpose()?,
             added: ids(&added),
             removed: ids(&removed),
+            skipped: vec![],
         })
     }
 
@@ -448,7 +535,8 @@ impl Device {
     /// [`MAX_GROUP_ACCOUNTS`] people after it): a commit made at the current epoch, pending until the server says yes.
     /// Proposals waiting in this epoch (a member's leave) go into the same commit, and into its claim.
     pub fn add(&mut self, gid: &[u8], entries: &[DirectoryEntry]) -> Result<Outgoing> {
-        let kps = entries.iter().map(|e| self.verify_listed_key_package(e)).collect::<Result<Vec<_>>>()?;
+        let (kps, entries, skipped) = self.screen(entries)?;
+        let entries = &entries[..];
         if kps.is_empty() {
             return Err(CoreError::Refused("nobody to add".into()));
         }
@@ -460,7 +548,9 @@ impl Device {
         Self::check_size(g, entries)?;
         let epoch = g.epoch().as_u64();
         let (commit, welcome, _gi) = g.add_members(provider, signer, &kps).map_err(mls)?;
-        Self::outgoing(g, gid, epoch, commit, Some(welcome))
+        let mut o = Self::outgoing(g, gid, epoch, commit, Some(welcome))?;
+        o.skipped = skipped;
+        Ok(o)
     }
 
     /// Remove devices (by device id) from a conversation: a commit, pending until the server says yes.
