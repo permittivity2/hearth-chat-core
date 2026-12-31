@@ -44,6 +44,20 @@ pub fn safety_number(key_a: &[u8], address_a: &str, key_b: &[u8], address_b: &st
     }
 }
 
+/// The prefix of the safety number's QR code (format v1 revision M1, section "Safety numbers").
+pub const QR_PREFIX: &str = "hcsn1:";
+
+/// What the QR code carries: `hcsn1:` and the 60 digits. The scanning side computes its own number and compares the
+/// two in full; any difference is "not verified".
+pub fn qr_payload(number: &str) -> String {
+    format!("{QR_PREFIX}{number}")
+}
+
+/// Compare a scanned QR payload with the number this side computed: true only for an exact match.
+pub fn qr_matches(scanned: &str, number: &str) -> bool {
+    scanned.strip_prefix(QR_PREFIX).map(|d| d.len() == 60 && d == number).unwrap_or(false)
+}
+
 /// The digits in twelve groups of five, as the apps show them.
 pub fn display(number: &str) -> String {
     number.as_bytes().chunks(5).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" ")
@@ -76,6 +90,17 @@ mod tests {
         assert_ne!(n1, safety_number(&KEY_A, "ann@example.com", &k, "bob@example.com"));
         assert_ne!(half(&KEY_A, "ann@example.com"), half(&KEY_A, "ann@example.org"));
         assert_eq!(half(&KEY_A, "Ann@Example.com"), half(&KEY_A, "ann@example.com"), "addresses are compared lowercase");
+    }
+
+    #[test]
+    fn qr() {
+        let n = safety_number(&KEY_A, "ann@example.com", &KEY_B, "bob@example.com");
+        assert!(qr_matches(&qr_payload(&n), &n));
+        let mut k = KEY_B;
+        k[0] ^= 1;
+        let other = safety_number(&KEY_A, "ann@example.com", &k, "bob@example.com");
+        assert!(!qr_matches(&qr_payload(&other), &n));
+        assert!(!qr_matches(&n, &n), "the prefix is required");
     }
 
     #[test]

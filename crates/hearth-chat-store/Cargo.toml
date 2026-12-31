@@ -1,0 +1,27 @@
+[package]
+name = "hearth-chat-store"
+description = "Hearth Chat's encrypted store on the device: every value under a random data key, the data key wrapped by a key from the person's passcode (Argon2id) and a device-bound secret; the app lock (unlock windows, the restart rule, delays, optional wipe)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# the browser build (hearth-chat-wasm): randomness from the JavaScript host
+js = ["getrandom/wasm_js"]
+
+[dependencies]
+# RustCrypto, all MIT OR Apache-2.0, all already in the tree through OpenMLS's provider except argon2 (and its
+# blake2/base64ct): XChaCha20-Poly1305 for every value (random 24-byte nonces need no counter), HKDF-SHA-256 and
+# HMAC-SHA-256 for subkeys and blinded record names, Argon2id for the passcode (the PHC winner, RFC 9106).
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+hmac = "0.13"
+sha2 = { workspace = true }
+zeroize = "1.8"
+getrandom = "0.4"
+ciborium = { workspace = true }

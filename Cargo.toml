@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hearth-chat-format",
     "crates/hearth-chat-core",
+    "crates/hearth-chat-store",
     "crates/hearth-chat-ffi",
     "crates/hearth-chat-wasm",
     "crates/hearth-chat-testclient",
@@ -27,6 +28,11 @@ ciborium = "0.2"
 sha2 = "0.11"
 hearth-chat-format = { path = "crates/hearth-chat-format", version = "=0.1.0" }
 hearth-chat-core = { path = "crates/hearth-chat-core", version = "=0.1.0" }
+
+# the tests build their dependencies optimised (OpenMLS's crypto and Argon2id are slow unoptimised; a 50-person
+# conversation and the store's key derivation run in the tests). Release artefacts are not affected.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 # reproducible: one codegen unit, no incremental state, nothing that depends on the build machine

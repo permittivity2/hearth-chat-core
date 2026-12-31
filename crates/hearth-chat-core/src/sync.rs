@@ -7,7 +7,14 @@
 //! - a `commit` item is processed **after checking the server's clear-text claim** (`added_devices`,
 //!   `removed_devices`) against the commit: a server that lies is caught ([`CoreError::ServerLied`]) and the commit
 //!   is not merged;
+//! - a `proposal` item (a member leaving) is kept for the next commit ([`Event::Proposal`]); any member then commits
+//!   it with [`Device::commit_pending`];
 //! - an `app` item is decrypted and its envelope read ([`Event::Message`]).
+//!
+//! Joined and Commit events carry the **device-list problems** of the members they bring in (stage M1): a member not
+//! on its account's signed list. `NoList` means "fetch `chat-identity` for this address, then
+//! [`Device::check_group`]"; `NotListed` / `KeyMismatch` that remain after a fresh fetch are a ghost device, shown as
+//! a warning and removed by commit.
 //!
 //! An item that cannot be processed comes back as an `Err` in its place; the others go on (one broken message does
 //! not stop a conversation).
@@ -16,12 +23,14 @@ use hearth_chat_format::credential::DeviceIdentity;
 use hearth_chat_format::envelope::Envelope;
 
 use crate::device::Device;
+use crate::identity::DeviceProblem;
 use crate::{CoreError, Result};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeKind {
     Welcome,
     Commit,
+    Proposal,
     App,
 }
 
@@ -30,6 +39,7 @@ impl ChangeKind {
         match s {
             "welcome" => Some(ChangeKind::Welcome),
             "commit" => Some(ChangeKind::Commit),
+            "proposal" => Some(ChangeKind::Proposal),
             "app" => Some(ChangeKind::App),
             _ => None,
         }
@@ -46,17 +56,48 @@ pub struct ChangeItem {
     pub sender_device: Option<String>,
     pub added_devices: Vec<String>,
     pub removed_devices: Vec<String>,
+    /// For a Welcome: the server's message-request flag (the person's `chat-settings` say a first message from this
+    /// sender waits in Requests). The client also decides by itself (an inviter it shares no conversation with).
+    pub request: bool,
+}
+
+impl ChangeItem {
+    /// An item without the optional fields (tests, and platforms building one field by field).
+    pub fn new(seq: u64, kind: ChangeKind, group_id: Vec<u8>, body: Vec<u8>, sender_device: Option<String>) -> Self {
+        ChangeItem { seq, kind, group_id, body, sender_device, added_devices: vec![], removed_devices: vec![], request: false }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     /// This device joined a conversation from a Welcome.
-    Joined { group_id: Vec<u8>, epoch: u64, members: Vec<DeviceIdentity> },
+    Joined {
+        group_id: Vec<u8>,
+        epoch: u64,
+        members: Vec<DeviceIdentity>,
+        /// The device that added this one (from the Welcome's signature).
+        inviter: Option<DeviceIdentity>,
+        /// Waiting in Requests until the person accepts ([`Device::accept`]).
+        request: bool,
+        /// Members not (yet) vouched for by their account's signed list.
+        problems: Vec<DeviceProblem>,
+    },
     /// A message, decrypted: who sent it (from the MLS credential, not from the server) and what.
     Message { group_id: Vec<u8>, sender: DeviceIdentity, envelope: Envelope, epoch: u64 },
     /// A commit was applied: the conversation is at `epoch` now.
-    Commit { group_id: Vec<u8>, by: DeviceIdentity, epoch: u64, added: Vec<DeviceIdentity>, removed: Vec<DeviceIdentity>, removed_me: bool },
-    /// Something valid but nothing to show (a proposal: M1).
+    Commit {
+        group_id: Vec<u8>,
+        by: DeviceIdentity,
+        epoch: u64,
+        added: Vec<DeviceIdentity>,
+        removed: Vec<DeviceIdentity>,
+        removed_me: bool,
+        /// Added devices not (yet) vouched for by their account's signed list.
+        problems: Vec<DeviceProblem>,
+    },
+    /// A member proposed a removal (a leave): kept until a commit covers it.
+    Proposal { group_id: Vec<u8>, by: DeviceIdentity, removes: Vec<DeviceIdentity>, epoch: u64 },
+    /// Something valid but nothing to show.
     Ignored { group_id: Vec<u8>, what: String },
 }
 
@@ -68,21 +109,49 @@ impl Device {
         }
         match item.kind {
             ChangeKind::Welcome => {
-                let gid = self.join(&item.body)?;
+                let gid = self.join_flagged(&item.body, item.request)?;
                 if gid != item.group_id {
                     // the Welcome is for another group than the server said: keep it under its real id, say so
                     return Err(CoreError::ServerLied("a Welcome filed under another conversation".into()));
                 }
-                Ok(Event::Joined { epoch: self.epoch(&gid)?, members: self.members(&gid)?, group_id: gid })
+                let info = self.info(&gid)?;
+                Ok(Event::Joined {
+                    epoch: self.epoch(&gid)?,
+                    members: self.members(&gid)?,
+                    inviter: info.inviter,
+                    request: info.request,
+                    problems: self.check_group(&gid)?,
+                    group_id: gid,
+                })
             }
             ChangeKind::Commit => self.process_raw(&item.group_id, &item.body, Some((&item.added_devices, &item.removed_devices))),
-            ChangeKind::App => self.process_raw(&item.group_id, &item.body, None),
+            ChangeKind::App | ChangeKind::Proposal => self.process_raw(&item.group_id, &item.body, None),
         }
     }
 
     /// Process a page, in order.
     pub fn ingest(&mut self, items: &[ChangeItem]) -> Vec<Result<Event>> {
         items.iter().map(|i| self.ingest_one(i)).collect()
+    }
+
+    /// The addresses whose signed lists a page of events asks for (`NoList` problems): the platform fetches each
+    /// with `chat-identity`, feeds [`crate::TrustStore::update`] and calls [`Device::check_group`] again.
+    pub fn lists_needed(events: &[Result<Event>]) -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for e in events.iter().flatten() {
+            let ps = match e {
+                Event::Joined { problems, .. } | Event::Commit { problems, .. } => problems,
+                _ => continue,
+            };
+            for p in ps {
+                if let DeviceProblem::NoList(a) = p {
+                    if !out.contains(a) {
+                        out.push(a.clone());
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Decrypt one message without a claim (a test's direct hand-over of bytes).

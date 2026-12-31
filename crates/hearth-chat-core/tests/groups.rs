@@ -1,20 +1,32 @@
 //! Clients exchanging group messages through an in-memory stand-in for the realm's relay with the server's rules
 //! (one ordered log, one cursor per device, the epoch check on commits, a removed device fetches up to its removal
-//! and no further, a device never gets its own posts back). The Perl relay's own tests (t/94-chat-store.t in the
-//! hearth repo) check the same rules on PostgreSQL; the sandbox proof runs the real thing end to end.
+//! and no further, a device never gets its own posts back, proposals in the log, the identity directory). The Perl
+//! relay's own tests (t/94-chat-store.t in the hearth repo) check the same rules on PostgreSQL; the sandbox proof runs
+//! the real thing end to end.
+//!
+//! Stage M1 adds: signed device lists (a ghost device the server makes is refused; a stale or forged list is refused),
+//! a second device of one account, leaving, message requests, names, and a 50-person conversation.
 
+use std::collections::BTreeMap;
+
+use hearth_chat_core::format::devicelist::SignedDeviceList;
 use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
-use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DirectoryEntry, Event, Outgoing};
+use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing, Proposal};
+
+const NOW: u64 = 1_767_000_000_000;
 
 #[derive(Default)]
 struct Relay {
     seq: u64,
-    log: Vec<ChangeItem>, // commits and app messages
+    log: Vec<ChangeItem>, // commits, proposals and app messages
     welcomes: Vec<(String, ChangeItem)>,
     members: Vec<(Vec<u8>, String, u64, Option<u64>)>, // group, device, joined_seq, left_seq
     epochs: Vec<(Vec<u8>, u64)>,
     key_packages: Vec<(String, String, Vec<u8>)>,
+    identities: BTreeMap<String, Vec<u8>>, // address -> signed device list (CBOR), what chat-identity answers
+    /// senders whose Welcomes the server flags as message requests (the receiver's chat-settings)
+    strangers_flagged: Vec<String>,
 }
 
 impl Relay {
@@ -33,6 +45,12 @@ impl Relay {
             self.key_packages.push((d.identity().address.clone(), d.device_id().to_string(), kp))
         }
     }
+    fn identity_set(&mut self, address: &str, signed: &SignedDeviceList) {
+        self.identities.insert(address.to_string(), signed.to_cbor());
+    }
+    fn identity(&self, address: &str) -> SignedDeviceList {
+        SignedDeviceList::from_cbor(&self.identities[address]).unwrap()
+    }
     fn claim(&mut self, address: &str) -> Vec<DirectoryEntry> {
         let mut out = vec![];
         let mut seen = vec![];
@@ -49,6 +67,24 @@ impl Relay {
         }
         out
     }
+    fn address_of_device(&self, d: &str) -> String {
+        for (a, l) in &self.identities {
+            let s = SignedDeviceList::from_cbor(l).unwrap();
+            if hearth_chat_core::format::devicelist::DeviceList::from_cbor(&s.list).unwrap().device(d).is_some() {
+                return a.clone();
+            }
+        }
+        String::new()
+    }
+    fn welcome_all(&mut self, sender: &str, o: &Outgoing) {
+        let flagged = self.strangers_flagged.contains(&self.address_of_device(sender));
+        for d in &o.added {
+            let w = self.next();
+            let mut item = ChangeItem::new(w, ChangeKind::Welcome, o.group_id.clone(), o.welcome.clone().unwrap(), Some(sender.into()));
+            item.request = flagged;
+            self.welcomes.push((d.clone(), item));
+        }
+    }
     fn create(&mut self, creator: &str, o: &Outgoing) {
         let s = self.next();
         self.epochs.push((o.group_id.clone(), o.epoch));
@@ -56,21 +92,7 @@ impl Relay {
         for d in &o.added {
             self.members.push((o.group_id.clone(), d.clone(), s, None))
         }
-        for d in &o.added {
-            let w = self.next();
-            self.welcomes.push((
-                d.clone(),
-                ChangeItem {
-                    seq: w,
-                    kind: ChangeKind::Welcome,
-                    group_id: o.group_id.clone(),
-                    body: o.welcome.clone().unwrap(),
-                    sender_device: Some(creator.into()),
-                    added_devices: vec![],
-                    removed_devices: vec![],
-                },
-            ));
-        }
+        self.welcome_all(creator, o);
     }
     fn is_member(&self, g: &[u8], d: &str) -> bool {
         self.members.iter().any(|(x, y, _, l)| x == g && y == d && l.is_none())
@@ -83,15 +105,10 @@ impl Relay {
             return Err(cur);
         }
         let s = self.next();
-        self.log.push(ChangeItem {
-            seq: s,
-            kind: ChangeKind::Commit,
-            group_id: o.group_id.clone(),
-            body: o.commit.clone(),
-            sender_device: Some(sender.into()),
-            added_devices: o.added.clone(),
-            removed_devices: o.removed.clone(),
-        });
+        let mut item = ChangeItem::new(s, ChangeKind::Commit, o.group_id.clone(), o.commit.clone(), Some(sender.into()));
+        item.added_devices = o.added.clone();
+        item.removed_devices = o.removed.clone();
+        self.log.push(item);
         for m in self.members.iter_mut() {
             if m.0 == o.group_id && o.removed.contains(&m.1) && m.3.is_none() {
                 m.3 = Some(s)
@@ -100,22 +117,19 @@ impl Relay {
         for d in &o.added {
             self.members.push((o.group_id.clone(), d.clone(), s, None))
         }
-        for d in &o.added {
-            let w = self.next();
-            self.welcomes.push((
-                d.clone(),
-                ChangeItem {
-                    seq: w,
-                    kind: ChangeKind::Welcome,
-                    group_id: o.group_id.clone(),
-                    body: o.welcome.clone().unwrap(),
-                    sender_device: Some(sender.into()),
-                    added_devices: vec![],
-                    removed_devices: vec![],
-                },
-            ));
-        }
+        self.welcome_all(sender, o);
         self.set_epoch(&o.group_id, cur + 1);
+        Ok(s)
+    }
+    /// chat-proposal: kept in the log like a message, only at the current epoch (a proposal belongs to its epoch)
+    fn propose(&mut self, sender: &str, p: &Proposal) -> Result<u64, u64> {
+        assert!(self.is_member(&p.group_id, sender));
+        let cur = self.epoch(&p.group_id);
+        if p.epoch != cur {
+            return Err(cur);
+        }
+        let s = self.next();
+        self.log.push(ChangeItem::new(s, ChangeKind::Proposal, p.group_id.clone(), p.body.clone(), Some(sender.into())));
         Ok(s)
     }
     fn send(&mut self, sender: &str, g: &[u8], body: Vec<u8>) -> Result<u64, &'static str> {
@@ -123,15 +137,7 @@ impl Relay {
             return Err("not a member");
         }
         let s = self.next();
-        self.log.push(ChangeItem {
-            seq: s,
-            kind: ChangeKind::App,
-            group_id: g.to_vec(),
-            body,
-            sender_device: Some(sender.into()),
-            added_devices: vec![],
-            removed_devices: vec![],
-        });
+        self.log.push(ChangeItem::new(s, ChangeKind::App, g.to_vec(), body, Some(sender.into())));
         Ok(s)
     }
     /// chat-changes for a device after a cursor
@@ -163,11 +169,22 @@ struct Client {
 }
 
 impl Client {
-    fn new(address: &str, device: &str) -> Self {
-        Client { dev: Device::new(address, device).unwrap(), cursor: 0, read: vec![], events: vec![] }
+    /// A first device: its account's identity key, the signed list published, key packages uploaded.
+    fn new(r: &mut Relay, address: &str, device: &str, kps: usize) -> Self {
+        let mut dev = Device::new(address, device).unwrap();
+        let signed = dev.create_account_identity("cli", "test", NOW).unwrap();
+        r.identity_set(address, &signed);
+        r.upload(&dev, kps);
+        Client { dev, cursor: 0, read: vec![], events: vec![] }
     }
     fn id(&self) -> String {
         self.dev.device_id().to_string()
+    }
+    /// chat-identity for each address, into the trust store
+    fn fetch(&mut self, r: &Relay, addresses: &[String]) {
+        for a in addresses {
+            self.dev.trust_mut().update(a, &r.identity(a), NOW).unwrap();
+        }
     }
     fn sync(&mut self, r: &Relay) -> Vec<Result<Event, CoreError>> {
         let items = r.changes(&self.id(), self.cursor);
@@ -175,6 +192,8 @@ impl Client {
             self.cursor = last.seq
         }
         let res = self.dev.ingest(&items);
+        let need = Device::lists_needed(&res);
+        self.fetch(r, &need);
         for e in res.iter().flatten() {
             if let Event::Message { envelope: Envelope { body: Body::Text { text }, .. }, .. } = e {
                 self.read.push(text.clone())
@@ -185,8 +204,24 @@ impl Client {
     }
     fn say(&mut self, r: &mut Relay, g: &[u8], text: &str) -> Result<u64, &'static str> {
         let id = MessageId::from_random(self.dev.random().unwrap());
-        let (bytes, _epoch) = self.dev.encrypt(g, &Envelope::text(id, 1_767_000_000_000, text)).unwrap();
+        let (bytes, _epoch) = self.dev.encrypt(g, &Envelope::text(id, NOW, text)).unwrap();
         r.send(&self.id(), g, bytes)
+    }
+    fn start(&mut self, r: &mut Relay, addresses: &[&str]) -> Vec<u8> {
+        let addrs: Vec<String> = addresses.iter().map(|s| s.to_string()).collect();
+        self.fetch(r, &addrs);
+        let entries: Vec<DirectoryEntry> = addrs.iter().flat_map(|a| r.claim(a)).collect();
+        let o = self.dev.create(&entries).unwrap();
+        r.create(&self.id(), &o);
+        o.group_id
+    }
+    fn add(&mut self, r: &mut Relay, g: &[u8], address: &str) -> u64 {
+        self.fetch(r, &[address.to_string()]);
+        let e = r.claim(address);
+        let o = self.dev.add(g, &e).unwrap();
+        let s = r.commit(&self.id(), &o).unwrap();
+        self.dev.commit_accepted(g).unwrap();
+        s
     }
 }
 
@@ -194,18 +229,13 @@ const CANARY: &str = "HEARTH-PLAINTEXT-CANARY-core-test";
 
 fn pair() -> (Relay, Client, Client, Vec<u8>) {
     let mut r = Relay::default();
-    let mut ann = Client::new("ann@example.com", "ann-device-000000000000");
-    let mut bob = Client::new("bob@example.com", "bob-device-000000000000");
-    r.upload(&bob.dev, 3);
-    let entries = r.claim("bob@example.com");
-    assert_eq!(entries.len(), 1);
-    let o = ann.dev.create(&entries).unwrap();
-    assert_eq!(o.added, vec![bob.id()]);
-    r.create(&ann.id(), &o);
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 3);
+    let mut bob = Client::new(&mut r, "bob@example.com", "bob-device-000000000000", 3);
+    let g = ann.start(&mut r, &["bob@example.com"]);
     let res = bob.sync(&r);
     assert!(matches!(res[0], Ok(Event::Joined { .. })), "{res:?}");
     let _ = ann.sync(&r);
-    (r, ann, bob, o.group_id)
+    (r, ann, bob, g)
 }
 
 #[test]
@@ -221,6 +251,11 @@ fn two_clients_exchange_messages_both_ways() {
     // the sender is the MLS credential's, not something the server said
     let Some(Event::Message { sender, .. }) = bob.events.iter().find(|e| matches!(e, Event::Message { .. })) else { panic!() };
     assert_eq!(sender.address, "ann@example.com");
+    // every member is vouched for by its account's signed list
+    assert!(ann.dev.check_group(&g).unwrap().is_empty());
+    assert!(bob.dev.check_group(&g).unwrap().is_empty());
+    // the safety number is the same on both sides
+    assert_eq!(ann.dev.safety_number("bob@example.com").unwrap(), bob.dev.safety_number("ann@example.com").unwrap());
     // nothing the relay holds carries the plaintext
     for i in r.log.iter().chain(r.welcomes.iter().map(|(_, w)| w)) {
         assert!(!i.body.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()), "plaintext on the relay");
@@ -230,18 +265,16 @@ fn two_clients_exchange_messages_both_ways() {
 #[test]
 fn add_a_third_then_remove_one() {
     let (mut r, mut ann, mut bob, g) = pair();
-    let mut cat = Client::new("cat@example.com", "cat-device-000000000000");
-    r.upload(&cat.dev, 2);
-    let e = r.claim("cat@example.com");
-    let o = ann.dev.add(&g, &e).unwrap();
-    r.commit(&ann.id(), &o).unwrap();
-    ann.dev.commit_accepted(&g).unwrap();
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 2);
+    ann.add(&mut r, &g, "cat@example.com");
     bob.sync(&r);
     cat.sync(&r);
-    assert!(bob
-        .events
-        .iter()
-        .any(|e| matches!(e, Event::Commit { added, .. } if added.len() == 1 && added[0].address == "cat@example.com")));
+    assert!(bob.events.iter().any(|e| matches!(e, Event::Commit { added, problems, .. }
+            if added.len() == 1 && added[0].address == "cat@example.com"
+            && problems == &vec![DeviceProblem::NoList("cat@example.com".into())])));
+    // bob's client fetched cat's list (the sync loop does it for NoList) and every member is vouched for now
+    assert!(bob.dev.check_group(&g).unwrap().is_empty());
+    assert!(cat.dev.check_group(&g).unwrap().is_empty());
     assert_eq!(cat.dev.members(&g).unwrap().len(), 3);
     cat.say(&mut r, &g, "hi from cat").unwrap();
     ann.sync(&r);
@@ -250,7 +283,8 @@ fn add_a_third_then_remove_one() {
     assert_eq!(bob.read, vec!["hi from cat"]);
 
     // ann removes bob; bob learns he was removed (he may fetch up to his removal), then nothing more
-    let o = ann.dev.remove(&g, &[bob.id()]).unwrap();
+    let o = ann.dev.remove_account(&g, "bob@example.com").unwrap();
+    assert_eq!(o.removed, vec![bob.id()]);
     let removal_seq = r.commit(&ann.id(), &o).unwrap();
     ann.dev.commit_accepted(&g).unwrap();
     bob.sync(&r);
@@ -273,10 +307,10 @@ fn add_a_third_then_remove_one() {
 #[test]
 fn stale_commit_is_refused_then_retried() {
     let (mut r, mut ann, mut bob, g) = pair();
-    let mut cat = Client::new("cat@example.com", "cat-device-000000000000");
-    let mut dan = Client::new("dan@example.com", "dan-device-000000000000");
-    r.upload(&cat.dev, 1);
-    r.upload(&dan.dev, 1);
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    let mut dan = Client::new(&mut r, "dan@example.com", "dan-device-000000000000", 1);
+    ann.fetch(&r, &["cat@example.com".into()]);
+    bob.fetch(&r, &["dan@example.com".into()]);
     // ann and bob both change the group at the same epoch; bob's reaches the server first
     let cat_kp = r.claim("cat@example.com");
     let dan_kp = r.claim("dan@example.com");
@@ -309,6 +343,7 @@ fn stale_commit_is_refused_then_retried() {
     for c in [&bob, &cat, &dan] {
         assert_eq!(c.dev.epoch_authenticator(&g).unwrap(), auth, "everyone agrees after the retry");
         assert_eq!(c.dev.members(&g).unwrap().len(), 4);
+        assert!(c.dev.check_group(&g).unwrap().is_empty());
     }
 }
 
@@ -331,6 +366,8 @@ fn key_packages_and_their_refusals() {
     assert!(kp.last_resort());
     let good = DirectoryEntry { address: "bob@example.com".into(), device_id: bob.device_id().into(), key_package: kps[0].clone() };
     assert!(ann.verify_key_package(&good).is_ok());
+    // with no device list known for bob, the key package is not enough to start a conversation
+    assert_eq!(ann.verify_listed_key_package(&good).unwrap_err(), CoreError::Untrusted(DeviceProblem::NoList("bob@example.com".into())));
     // the directory names another device or another account than the key package's credential
     let other_device = DirectoryEntry { device_id: "zzz-device-000000000000".into(), ..good.clone() };
     assert!(matches!(ann.verify_key_package(&other_device), Err(CoreError::Refused(_))));
@@ -351,6 +388,216 @@ fn key_packages_and_their_refusals() {
 }
 
 #[test]
+fn a_ghost_device_made_by_the_server_is_refused() {
+    let mut r = Relay::default();
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 1);
+    let _bob = Client::new(&mut r, "bob@example.com", "bob-device-000000000000", 1);
+    // the server makes a device of its own in bob's name (its key package is perfectly valid MLS) and hands it out
+    // beside bob's real one: injected into the directory, as by hand into the database
+    let ghost = Device::new("bob@example.com", "ghost-device-0000000000").unwrap();
+    r.upload(&ghost, 1);
+    ann.fetch(&r, &["bob@example.com".into()]);
+    let entries = r.claim("bob@example.com");
+    assert_eq!(entries.len(), 2, "the server's claim answers both");
+    let e = ann.dev.create(&entries).unwrap_err();
+    assert_eq!(
+        e,
+        CoreError::Untrusted(DeviceProblem::NotListed { address: "bob@example.com".into(), device_id: "ghost-device-0000000000".into() })
+    );
+    assert!(ann.dev.groups().is_empty(), "nothing was started");
+    // the same device id with a key the list does not name (a key package swapped by the server)
+    let swapped = Device::new("bob@example.com", "bob-device-000000000000").unwrap();
+    let kp = swapped.key_packages(1, false).unwrap().remove(0);
+    let e = ann
+        .dev
+        .create(&[DirectoryEntry { address: "bob@example.com".into(), device_id: "bob-device-000000000000".into(), key_package: kp }])
+        .unwrap_err();
+    assert!(matches!(e, CoreError::Untrusted(DeviceProblem::KeyMismatch { .. })), "{e}");
+    // and the server cannot cover it with a forged list: signed by a key it made, it is an identity change, refused
+    let mut server = Device::new("bob@example.com", "ghost-device-0000000000").unwrap();
+    let forged = server.create_account_identity("cli", "ghost", NOW).unwrap();
+    assert_eq!(ann.dev.trust_mut().update("bob@example.com", &forged, NOW), Err(CoreError::IdentityChanged("bob@example.com".into())));
+    r.upload(&ghost, 1);
+    assert!(ann.dev.create(&r.claim("bob@example.com")).is_err());
+}
+
+#[test]
+fn a_stale_device_list_cannot_bring_a_removed_device_back() {
+    let mut r = Relay::default();
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 1);
+    let mut bob = Client::new(&mut r, "bob@example.com", "bob-device-000000000000", 1);
+    // bob has a laptop too, then loses it and takes it off his list
+    let laptop = Device::new("bob@example.com", "bob-laptop-000000000000").unwrap();
+    let v2 = bob.dev.approve_device(laptop.list_entry("web", "laptop"), NOW + 1).unwrap();
+    r.identity_set("bob@example.com", &v2);
+    ann.fetch(&r, &["bob@example.com".into()]);
+    let v3 = bob.dev.revoke_device("bob-laptop-000000000000", NOW + 2).unwrap();
+    r.identity_set("bob@example.com", &v3);
+    ann.fetch(&r, &["bob@example.com".into()]);
+    // the server answers the old list (version 2, validly signed) with the lost laptop's key package
+    r.identity_set("bob@example.com", &v2);
+    let e = ann.dev.trust_mut().update("bob@example.com", &r.identity("bob@example.com"), NOW).unwrap_err();
+    assert!(matches!(e, CoreError::Refused(ref w) if w.contains("stale")), "{e}");
+    r.upload(&laptop, 1);
+    let e = ann.dev.create(&r.claim("bob@example.com")).unwrap_err();
+    assert!(
+        matches!(e, CoreError::Untrusted(DeviceProblem::NotListed { ref device_id, .. }) if device_id == "bob-laptop-000000000000"),
+        "{e}"
+    );
+}
+
+#[test]
+fn a_second_device_of_one_account() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    // bob's second device registers; bob's first device (the one with the identity key) approves it
+    let mut bob2 =
+        Client { dev: Device::new("bob@example.com", "bob-tablet-000000000000").unwrap(), cursor: 0, read: vec![], events: vec![] };
+    let signed = bob.dev.approve_device(bob2.dev.list_entry("web", "tablet"), NOW + 1).unwrap();
+    r.identity_set("bob@example.com", &signed);
+    r.upload(&bob2.dev, 1);
+    bob2.fetch(&r, &["bob@example.com".into()]);
+    // bob's first device adds the new one to each of his conversations
+    assert_eq!(bob.dev.own_devices_missing(&g).unwrap(), vec![bob2.id()]);
+    let e: Vec<DirectoryEntry> = r.claim("bob@example.com").into_iter().filter(|e| e.device_id == bob2.id()).collect();
+    let o = bob.dev.add(&g, &e).unwrap();
+    r.commit(&bob.id(), &o).unwrap();
+    bob.dev.commit_accepted(&g).unwrap();
+    // ann had bob's old list: the commit names a device she cannot vouch for yet; a fresh fetch settles it
+    let items = r.changes(&ann.id(), ann.cursor);
+    ann.cursor = items.last().unwrap().seq;
+    let res = ann.dev.ingest(&items);
+    let Some(Ok(Event::Commit { problems, .. })) = res.last() else { panic!("{res:?}") };
+    assert_eq!(problems, &vec![DeviceProblem::NotListed { address: "bob@example.com".into(), device_id: bob2.id() }]);
+    ann.fetch(&r, &["bob@example.com".into()]);
+    assert!(ann.dev.check_group(&g).unwrap().is_empty(), "the new list vouches for bob's tablet");
+    // the tablet joins: it is bob's own conversation, never a request
+    let res = bob2.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: false, .. })), "{res:?}");
+    assert!(bob2.dev.check_group(&g).unwrap().is_empty());
+    ann.say(&mut r, &g, "to both of bob's devices").unwrap();
+    bob.sync(&r);
+    bob2.sync(&r);
+    assert_eq!(bob.read, vec!["to both of bob's devices"]);
+    assert_eq!(bob2.read, vec!["to both of bob's devices"]);
+    assert_eq!(ann.dev.accounts(&g).unwrap(), vec!["ann@example.com", "bob@example.com"]);
+    // bob leaves from his tablet: both of his devices go, by one commit of ann's
+    let ps = bob2.dev.leave(&g).unwrap();
+    assert_eq!(ps.len(), 2, "one proposal per device of the account");
+    for p in &ps {
+        r.propose(&bob2.id(), p).unwrap();
+    }
+    ann.sync(&r);
+    let o = ann.dev.commit_pending(&g).unwrap().unwrap();
+    let mut removed = o.removed.clone();
+    removed.sort();
+    let mut want = vec![bob.id(), bob2.id()];
+    want.sort();
+    assert_eq!(removed, want);
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    bob.sync(&r);
+    bob2.sync(&r);
+    assert!(!bob.dev.is_active(&g).unwrap() && !bob2.dev.is_active(&g).unwrap());
+    assert_eq!(ann.dev.accounts(&g).unwrap(), vec!["ann@example.com"]);
+}
+
+#[test]
+fn leaving_by_proposal() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    ann.add(&mut r, &g, "cat@example.com");
+    bob.sync(&r);
+    cat.sync(&r);
+    // bob leaves: a proposal; ann sees it first and commits it
+    let ps = bob.dev.leave(&g).unwrap();
+    assert_eq!(ps.len(), 1);
+    for p in &ps {
+        r.propose(&bob.id(), p).unwrap();
+    }
+    assert_eq!(bob.dev.commit_pending(&g).unwrap(), None, "a leaving device does not commit its own removal");
+    let res = ann.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Proposal { removes, .. }) if removes[0].device_id == bob.id()), "{res:?}");
+    assert!(ann.dev.has_pending_proposals(&g).unwrap());
+    let o = ann.dev.commit_pending(&g).unwrap().expect("a commit");
+    assert_eq!(o.removed, vec![bob.id()], "the claim is read from the commit");
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    let res = cat.sync(&r);
+    assert!(res.iter().all(|e| e.is_ok()), "the claim matches what cat sees in the commit: {res:?}");
+    bob.sync(&r);
+    assert!(bob.events.iter().any(|e| matches!(e, Event::Commit { removed_me: true, .. })));
+    assert!(!bob.dev.is_active(&g).unwrap());
+    bob.dev.forget(&g).unwrap();
+    assert!(!bob.dev.has_group(&g));
+    cat.say(&mut r, &g, "bob is gone").unwrap();
+    ann.sync(&r);
+    assert_eq!(ann.read, vec!["bob is gone"]);
+    assert_eq!(ann.dev.accounts(&g).unwrap(), vec!["ann@example.com", "cat@example.com"]);
+}
+
+#[test]
+fn a_leave_that_lost_the_race_is_proposed_again() {
+    let (mut r, mut ann, mut bob, g) = pair();
+    let _cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    let ps = bob.dev.leave(&g).unwrap();
+    // ann commits something else at that epoch first: bob's proposal is of an epoch gone
+    ann.add(&mut r, &g, "cat@example.com");
+    assert!(r.propose(&bob.id(), &ps[0]).is_err(), "the relay refuses a proposal of an old epoch");
+    bob.sync(&r);
+    let ps = bob.dev.leave(&g).unwrap();
+    r.propose(&bob.id(), &ps[0]).unwrap();
+    ann.sync(&r);
+    let o = ann.dev.commit_pending(&g).unwrap().unwrap();
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    bob.sync(&r);
+    assert!(!bob.dev.is_active(&g).unwrap());
+}
+
+#[test]
+fn message_requests_and_names() {
+    let mut r = Relay::default();
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 4);
+    let mut bob = Client::new(&mut r, "bob@example.com", "bob-device-000000000000", 4);
+    let mut eve = Client::new(&mut r, "eve@example.com", "eve-device-000000000000", 4);
+    // bob starts a chat with ann: they have never talked, so it waits in ann's Requests
+    let g1 = bob.start(&mut r, &["ann@example.com"]);
+    let res = ann.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: true, inviter: Some(i), .. }) if i.address == "bob@example.com"), "{res:?}");
+    assert_eq!(ann.dev.requests(), vec![g1.clone()]);
+    ann.dev.accept(&g1).unwrap();
+    assert!(ann.dev.requests().is_empty());
+    // the next conversation bob starts with ann is not a request: they talk already
+    let g2 = bob.start(&mut r, &["ann@example.com"]);
+    let res = ann.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: false, .. })), "{res:?}");
+    // the server's flag (ann's settings: only people she knows) makes it a request whatever the client knows
+    r.strangers_flagged.push("bob@example.com".into());
+    let g3 = bob.start(&mut r, &["ann@example.com"]);
+    let res = ann.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: true, .. })), "{res:?}");
+    // a group with a stranger in it, started by someone ann knows, is not a request for ann; it is for eve
+    r.strangers_flagged.clear();
+    let _g4 = bob.start(&mut r, &["ann@example.com", "eve@example.com"]);
+    let res = ann.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: false, .. })), "{res:?}");
+    let res = eve.sync(&r);
+    assert!(matches!(&res[0], Ok(Event::Joined { request: true, .. })), "{res:?}");
+    // names: a group-meta message, seen by every member
+    let env = bob.dev.rename(&g2, "Lunch crew", NOW).unwrap();
+    let (ct, _) = bob.dev.encrypt(&g2, &env).unwrap();
+    r.send(&bob.id(), &g2, ct).unwrap();
+    ann.sync(&r);
+    assert_eq!(ann.dev.info(&g2).unwrap().name, "Lunch crew");
+    assert_eq!(bob.dev.info(&g2).unwrap().name, "Lunch crew");
+    // requests and names survive a restart of the device
+    let back = Device::restore(&ann.dev.save()).unwrap();
+    assert_eq!(back.info(&g2).unwrap().name, "Lunch crew");
+    assert_eq!(back.requests(), vec![g3]);
+    assert!(back.check_group(&g2).unwrap().is_empty(), "the trust store came back too");
+}
+
+#[test]
 fn tampered_messages_and_lying_servers_are_caught() {
     let (mut r, mut ann, mut bob, g) = pair();
     ann.say(&mut r, &g, "intact").unwrap();
@@ -360,11 +607,8 @@ fn tampered_messages_and_lying_servers_are_caught() {
     assert!(bob.dev.ingest_one(&item).is_err(), "a flipped ciphertext byte does not decrypt");
 
     // the server claims a commit added nobody, but it adds cat: bob refuses it and stays where he was
-    let mut cat = Client::new("cat@example.com", "cat-device-000000000000");
-    r.upload(&cat.dev, 1);
-    let o = ann.dev.add(&g, &r.claim("cat@example.com")).unwrap();
-    let seq = r.commit(&ann.id(), &o).unwrap();
-    ann.dev.commit_accepted(&g).unwrap();
+    let mut cat = Client::new(&mut r, "cat@example.com", "cat-device-000000000000", 1);
+    let seq = ann.add(&mut r, &g, "cat@example.com");
     let mut lie = r.log.iter().find(|i| i.seq == seq).unwrap().clone();
     lie.added_devices = vec![];
     let before = bob.dev.epoch(&g).unwrap();
@@ -389,8 +633,69 @@ fn state_survives_save_and_restore() {
     bob.sync(&r);
     assert_eq!(bob.read, vec!["after a restart"]);
     assert_eq!(bob.dev.groups(), vec![g.clone()]);
+    assert!(bob.dev.account().is_some(), "the identity key came back");
     bob.say(&mut r, &g, "still here").unwrap();
     ann.sync(&r);
     assert_eq!(ann.read, vec!["still here"]);
     assert!(Device::restore(&saved[..saved.len() / 2]).is_err(), "a cut state is refused");
+}
+
+#[test]
+fn fifty_people_and_no_more() {
+    let mut r = Relay::default();
+    let mut ann = Client::new(&mut r, "ann@example.com", "ann-device-000000000000", 1);
+    let mut others: Vec<Client> =
+        (1..50).map(|i| Client::new(&mut r, &format!("p{i:02}@example.com"), &format!("p{i:02}-device-0000000000000"), 1)).collect();
+    let addrs: Vec<String> = others.iter().map(|c| c.dev.identity().address.clone()).collect();
+    let t = std::time::Instant::now();
+    let refs: Vec<&str> = addrs.iter().map(|s| s.as_str()).collect();
+    let g = ann.start(&mut r, &refs);
+    let made = t.elapsed();
+    assert_eq!(ann.dev.accounts(&g).unwrap().len(), 50);
+    let welcome_bytes = r.welcomes[0].1.body.len();
+    let t = std::time::Instant::now();
+    for c in others.iter_mut() {
+        let res = c.sync(&r);
+        assert!(matches!(&res[0], Ok(Event::Joined { .. })), "{res:?}");
+        assert!(c.dev.check_group(&g).unwrap().is_empty());
+    }
+    let joined = t.elapsed() / 49;
+    let t = std::time::Instant::now();
+    ann.say(&mut r, &g, "hello all fifty").unwrap();
+    for c in others.iter_mut() {
+        c.sync(&r);
+        assert_eq!(c.read, vec!["hello all fifty"]);
+    }
+    let read = t.elapsed() / 49;
+    // the 51st person is refused
+    let mut extra = Client::new(&mut r, "p50@example.com", "p50-device-0000000000000", 1);
+    ann.fetch(&r, &["p50@example.com".into()]);
+    let e = ann.dev.add(&g, &r.claim("p50@example.com")).unwrap_err();
+    assert_eq!(e, CoreError::TooManyMembers(51));
+    // one is removed, then there is room
+    let t = std::time::Instant::now();
+    let o = ann.dev.remove_account(&g, "p49@example.com").unwrap();
+    r.commit(&ann.id(), &o).unwrap();
+    ann.dev.commit_accepted(&g).unwrap();
+    let removed = t.elapsed();
+    r.upload(&extra.dev, 1);
+    ann.add(&mut r, &g, "p50@example.com");
+    extra.sync(&r);
+    assert_eq!(extra.dev.accounts(&g).unwrap().len(), 50);
+    for c in others.iter_mut().take(3) {
+        c.sync(&r);
+    }
+    assert_eq!(others[0].dev.epoch_authenticator(&g).unwrap(), extra.dev.epoch_authenticator(&g).unwrap());
+    println!("50 people: made {made:?} (welcome {welcome_bytes} B), a joiner {joined:?}, a reader {read:?}, a removal {removed:?}");
+    // creating with 51 at once is refused before anything is made
+    let mut zed = Client::new(&mut r, "zed@example.com", "zed-device-0000000000000", 1);
+    let mut all: Vec<String> = addrs.clone();
+    all.push("p50@example.com".into());
+    zed.fetch(&r, &all);
+    for c in others.iter() {
+        r.upload(&c.dev, 1);
+    }
+    r.upload(&extra.dev, 1);
+    let entries: Vec<DirectoryEntry> = all.iter().flat_map(|a| r.claim(a)).collect();
+    assert_eq!(zed.dev.create(&entries).unwrap_err(), CoreError::TooManyMembers(51));
 }

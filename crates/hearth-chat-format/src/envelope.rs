@@ -11,9 +11,11 @@
 //! - `reaction`  `to`, `emoji` (empty: the reaction taken back)
 //! - `edit`      `to`, `text` (the new text of the sender's own message)
 //! - `delete`    `to` (delete for everyone: the sender's own message)
+//! - `group-meta` `name` (the conversation's name as its members see it; since format v1 revision M1 -- an M0 reader
+//!   shows it as "update the app to see this", which the unknown-type rule allows)
 //!
 //! Reserved for later stages, read as [`Body::Unknown`] by this version: `attachment`, `timer`, `receipt`,
-//! `typing`, `group-meta`, `device-list`. **The unknown-type rule**: a type this code does not know is kept and
+//! `typing`, `device-list`. **The unknown-type rule**: a type this code does not know is kept and
 //! shown as "update the app to see this" -- never dropped silently, never an error. Fields a known type does not
 //! name are ignored (a later version may add some). A `v` above [`crate::FORMAT_VERSION`] is
 //! [`FormatError::UnknownVersion`], shown the same way.
@@ -27,6 +29,8 @@ use crate::FormatError;
 
 /// The longest text a message carries (64 KiB of UTF-8); longer is an attachment.
 pub const MAX_TEXT: usize = 65536;
+/// The longest conversation name (UTF-8 bytes).
+pub const MAX_NAME: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Body {
@@ -48,6 +52,10 @@ pub enum Body {
     Delete {
         to: MessageId,
     },
+    /// The conversation's name (empty: no name), set by any member; the latest by the MLS order wins.
+    GroupMeta {
+        name: String,
+    },
     /// A type this version does not know: shown as "update the app to see this".
     Unknown {
         kind: String,
@@ -62,6 +70,7 @@ impl Body {
             Body::Reaction { .. } => "reaction",
             Body::Edit { .. } => "edit",
             Body::Delete { .. } => "delete",
+            Body::GroupMeta { .. } => "group-meta",
             Body::Unknown { kind } => kind,
         }
     }
@@ -103,6 +112,12 @@ impl Envelope {
                 f.push(("emoji", Value::Text(emoji.clone())));
             }
             Body::Delete { to } => f.push(("to", Value::Bytes(to.0.to_vec()))),
+            Body::GroupMeta { name } => {
+                if name.len() > MAX_NAME {
+                    return Err(FormatError::TooBig(name.len()));
+                }
+                f.push(("name", Value::Text(name.clone())))
+            }
             Body::Unknown { kind } => return Err(FormatError::Malformed(format!("cannot write a message of the unknown type {kind}"))),
         }
         Ok(cbor::to_vec(&cbor::map(f)))
@@ -140,6 +155,13 @@ impl Envelope {
             "reaction" => Body::Reaction { to: to()?, emoji: cbor::get_text(&m, "emoji")? },
             "edit" => Body::Edit { to: to()?, text: cbor::get_text(&m, "text")? },
             "delete" => Body::Delete { to: to()? },
+            "group-meta" => {
+                let name = cbor::get_text(&m, "name")?;
+                if name.len() > MAX_NAME {
+                    return Err(FormatError::TooBig(name.len()));
+                }
+                Body::GroupMeta { name }
+            }
             _ => Body::Unknown { kind },
         };
         Ok(Envelope { id, ts, body })
@@ -163,6 +185,8 @@ mod tests {
             Body::Reaction { to: id(2), emoji: "".into() },
             Body::Edit { to: id(3), text: "fixed".into() },
             Body::Delete { to: id(4) },
+            Body::GroupMeta { name: "Lunch crew".into() },
+            Body::GroupMeta { name: "".into() },
         ] {
             let e = Envelope { id: id(9), ts: 1_767_000_000_000, body };
             let sealed = e.seal().unwrap();
@@ -224,5 +248,7 @@ mod tests {
         assert!(Envelope::from_cbor(&cbor::to_vec(&short_id)).is_err());
         let too_long = Envelope::text(id(1), 1, &"x".repeat(MAX_TEXT + 1));
         assert!(matches!(too_long.seal(), Err(FormatError::TooBig(_))));
+        let long_name = Envelope { id: id(1), ts: 1, body: Body::GroupMeta { name: "n".repeat(MAX_NAME + 1) } };
+        assert!(matches!(long_name.seal(), Err(FormatError::TooBig(_))));
     }
 }

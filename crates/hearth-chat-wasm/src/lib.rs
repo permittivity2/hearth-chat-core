@@ -30,6 +30,10 @@ fn run() -> Result<(), String> {
     let e = |x: hearth_chat_core::CoreError| x.to_string();
     let mut a = Device::new("ann@example.com", "selftest-ann-0000000000").map_err(e)?;
     let mut b = Device::new("bob@example.com", "selftest-bob-0000000000").map_err(e)?;
+    let la = a.create_account_identity("web", "self-test", 1).map_err(e)?;
+    let lb = b.create_account_identity("web", "self-test", 1).map_err(e)?;
+    a.trust_mut().update("bob@example.com", &lb, 1).map_err(e)?;
+    b.trust_mut().update("ann@example.com", &la, 1).map_err(e)?;
     let kp = b.key_packages(1, false).map_err(e)?.remove(0);
     let o =
         a.create(&[DirectoryEntry { address: "bob@example.com".into(), device_id: b.device_id().into(), key_package: kp }]).map_err(e)?;

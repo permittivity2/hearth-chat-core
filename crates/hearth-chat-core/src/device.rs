@@ -3,25 +3,37 @@
 //! A [`Device`] is made once per device, after the realm gave the device its id (`chat-device-add`). It then:
 //! - makes **key packages** for the directory (`chat-keypackages-upload`), one of them the "last resort";
 //! - checks key packages the directory hands out (`chat-keypackages-claim`) against the address and device the
-//!   directory named ([`Device::verify_key_package`]);
-//! - **creates** a conversation and **adds** or **removes** devices: each change is an [`Outgoing`] commit (plus a
-//!   Welcome for new devices) the platform posts (`chat-conversation-create`, `chat-commit`); it is merged only once
-//!   the server accepted it ([`Device::commit_accepted`]) and dropped on a 409 ([`Device::commit_refused`]: sync,
-//!   then make the change again);
+//!   directory named ([`Device::verify_key_package`]) **and against the account's signed device list** in the
+//!   device's [`TrustStore`] (stage M1: a device the account's identity key did not list is refused, so the server
+//!   cannot slip a ghost device into a conversation);
+//! - **creates** a conversation (up to [`MAX_GROUP_ACCOUNTS`] people) and **adds** or **removes** devices: each change
+//!   is an [`Outgoing`] commit (plus a Welcome for new devices) the platform posts (`chat-conversation-create`,
+//!   `chat-commit`); it is merged only once the server accepted it ([`Device::commit_accepted`]) and dropped on a 409
+//!   ([`Device::commit_refused`]: sync, then make the change again). The clear-text claim (`added`, `removed`) is read
+//!   from the commit itself, so it always matches what members will check;
+//! - **leaves** with proposals ([`Device::leave`]: this device and the account's other devices in the conversation);
+//!   any member commits pending proposals ([`Device::commit_pending`]);
+//! - keeps per conversation a **name** (the `group-meta` message) and the **message request** flag: a conversation
+//!   started by an account this device has no accepted conversation with -- or that the server flagged -- waits in
+//!   Requests until [`Device::accept`];
 //! - **encrypts** an envelope for a conversation (`chat-send`) and **reads** what comes back (`crate::sync`);
-//! - **saves** its whole state as bytes and is **restored** from them (the platforms keep those bytes encrypted:
-//!   SQLCipher natively, a WebCrypto-wrapped snapshot on the web -- M1).
+//! - **saves** its whole state as bytes and is **restored** from them (the platforms keep those bytes in the
+//!   encrypted store, `hearth-chat-store`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use ciborium::value::Value;
+use hearth_chat_format::cbor;
 use hearth_chat_format::credential::DeviceIdentity;
-use hearth_chat_format::envelope::Envelope;
+use hearth_chat_format::devicelist::DeviceEntry;
+use hearth_chat_format::envelope::{Body, Envelope};
 use openmls::prelude::{tls_codec::*, *};
 use openmls_basic_credential::SignatureKeyPair;
 use openmls_rust_crypto::OpenMlsRustCrypto;
 use openmls_traits::{random::OpenMlsRand, OpenMlsProvider};
 
-use crate::{mls, CoreError, Result, CIPHERSUITE, MAX_PAST_EPOCHS};
+use crate::identity::{AccountIdentity, DeviceProblem, TrustStore};
+use crate::{mls, CoreError, Result, CIPHERSUITE, MAX_GROUP_ACCOUNTS, MAX_PAST_EPOCHS};
 
 /// A key package as the directory hands it out: whose, which device, the bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,11 +60,34 @@ pub struct Outgoing {
     pub removed: Vec<String>,
 }
 
+/// A proposal, ready to post (`chat-proposal`): the epoch it was made at and the bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proposal {
+    pub group_id: Vec<u8>,
+    pub epoch: u64,
+    pub body: Vec<u8>,
+}
+
+/// What a device keeps about a conversation beside MLS's own state (inside the encrypted store, never on the server).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GroupInfo {
+    /// The name the members gave it (`group-meta`), empty for none.
+    pub name: String,
+    /// Waiting in Requests: started by an account this device had no accepted conversation with (or flagged so by
+    /// the server, per the person's settings), until [`Device::accept`].
+    pub request: bool,
+    /// The device that added this one (from the Welcome's signature, not from the server).
+    pub inviter: Option<DeviceIdentity>,
+}
+
 pub struct Device {
     identity: DeviceIdentity,
     provider: OpenMlsRustCrypto,
     signer: SignatureKeyPair,
     groups: BTreeMap<Vec<u8>, MlsGroup>,
+    info: BTreeMap<Vec<u8>, GroupInfo>,
+    trust: TrustStore,
+    account: Option<AccountIdentity>,
 }
 
 fn group_config() -> MlsGroupCreateConfig {
@@ -81,6 +116,24 @@ pub fn identity_of(credential: &Credential) -> Result<DeviceIdentity> {
     Ok(DeviceIdentity::from_bytes(basic.identity())?)
 }
 
+/// Who a pending (or staged) commit adds and removes, read from the commit itself.
+fn commit_claims(g: &MlsGroup, sc: &StagedCommit) -> Result<(Vec<DeviceIdentity>, Vec<DeviceIdentity>)> {
+    let added =
+        sc.add_proposals().map(|p| identity_of(p.add_proposal().key_package().leaf_node().credential())).collect::<Result<Vec<_>>>()?;
+    let removed = sc
+        .remove_proposals()
+        .map(|p| {
+            let idx = p.remove_proposal().removed();
+            g.member(idx).ok_or_else(|| CoreError::Refused("a removal of nobody".into())).and_then(identity_of)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((added, removed))
+}
+
+fn ids(v: &[DeviceIdentity]) -> Vec<String> {
+    v.iter().map(|i| i.device_id.clone()).collect()
+}
+
 impl Device {
     /// A new device: its own signature key and credential (`hc1:<address>/<device_id>`).
     pub fn new(address: &str, device_id: &str) -> Result<Self> {
@@ -88,7 +141,15 @@ impl Device {
         let provider = OpenMlsRustCrypto::default();
         let signer = SignatureKeyPair::new(CIPHERSUITE.signature_algorithm()).map_err(mls)?;
         signer.store(provider.storage()).map_err(mls)?;
-        Ok(Device { identity, provider, signer, groups: BTreeMap::new() })
+        Ok(Device {
+            identity,
+            provider,
+            signer,
+            groups: BTreeMap::new(),
+            info: BTreeMap::new(),
+            trust: TrustStore::default(),
+            account: None,
+        })
     }
 
     pub fn identity(&self) -> &DeviceIdentity {
@@ -101,12 +162,99 @@ impl Device {
     pub fn signature_key(&self) -> Vec<u8> {
         self.signer.to_public_vec()
     }
+    /// This device as an entry of its account's device list.
+    pub fn list_entry(&self, kind: &str, label: &str) -> DeviceEntry {
+        DeviceEntry { id: self.device_id().to_string(), key: self.signature_key(), kind: kind.to_string(), label: label.to_string() }
+    }
 
-    fn credential(&self) -> CredentialWithKey {
-        CredentialWithKey {
-            credential: BasicCredential::new(self.identity.to_bytes()).into(),
-            signature_key: self.signer.to_public_vec().into(),
+    // ---- identity and trust ---------------------------------------------------------------------------------------
+
+    /// The lists this device knows (other accounts' and its own).
+    pub fn trust(&self) -> &TrustStore {
+        &self.trust
+    }
+    pub fn trust_mut(&mut self) -> &mut TrustStore {
+        &mut self.trust
+    }
+    /// Make this the account's first device: a new identity key, a list naming this device (version 1). Answers the
+    /// signed list to publish (`chat-identity-set`); the device's own trust store takes it in too.
+    pub fn create_account_identity(
+        &mut self,
+        kind: &str,
+        label: &str,
+        now_ms: u64,
+    ) -> Result<hearth_chat_format::devicelist::SignedDeviceList> {
+        if self.account.is_some() {
+            return Err(CoreError::Refused("this device holds its account's identity key already".into()));
         }
+        let acct = AccountIdentity::create(&self.identity.address, self.list_entry(kind, label), now_ms)?;
+        let signed = acct.signed()?;
+        self.trust.update(&self.identity.address, &signed, now_ms)?;
+        self.account = Some(acct);
+        Ok(signed)
+    }
+    /// The account identity, on the device that holds its key.
+    pub fn account(&self) -> Option<&AccountIdentity> {
+        self.account.as_ref()
+    }
+    /// Vouch for another device of this account (its id and MLS signature key, as that device shows them): the next
+    /// signed list to publish. Then add it to this account's conversations ([`Device::own_devices_missing`]).
+    pub fn approve_device(&mut self, entry: DeviceEntry, now_ms: u64) -> Result<hearth_chat_format::devicelist::SignedDeviceList> {
+        let acct = self.account.as_mut().ok_or(CoreError::Refused("only a device holding the identity key approves devices".into()))?;
+        let signed = acct.add_device(entry, now_ms)?;
+        self.trust.update(&self.identity.address, &signed, now_ms)?;
+        Ok(signed)
+    }
+    /// Take a device off this account's list (lost, sold, stale): the next signed list to publish. Every member's
+    /// client then sees it unlisted and commits its removal.
+    pub fn revoke_device(&mut self, device_id: &str, now_ms: u64) -> Result<hearth_chat_format::devicelist::SignedDeviceList> {
+        if device_id == self.device_id() {
+            return Err(CoreError::Refused("a device does not revoke itself from its own list".into()));
+        }
+        let acct = self.account.as_mut().ok_or(CoreError::Refused("only a device holding the identity key revokes devices".into()))?;
+        let signed = acct.remove_device(device_id, now_ms)?;
+        self.trust.update(&self.identity.address, &signed, now_ms)?;
+        Ok(signed)
+    }
+    /// The safety number with another account (both lists known; this account's identity key from the trust store).
+    pub fn safety_number(&self, their_address: &str) -> Result<String> {
+        let me =
+            self.trust.get(&self.identity.address).ok_or(CoreError::Untrusted(DeviceProblem::NoList(self.identity.address.clone())))?;
+        self.trust.safety_number(&self.identity.address, &me.identity_key, their_address)
+    }
+
+    /// Every member of a conversation checked against its account's signed list: the problems (empty: all listed).
+    /// `NoList` problems name the addresses whose lists the platform fetches (`chat-identity`) before asking again.
+    pub fn check_group(&self, gid: &[u8]) -> Result<Vec<DeviceProblem>> {
+        let g = self.group(gid)?;
+        let mut out = vec![];
+        for m in g.members() {
+            let id = identity_of(&m.credential)?;
+            if let Err(p) = self.trust.check_device(&id.address, &id.device_id, &m.signature_key) {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// The addresses in a conversation (its people).
+    pub fn accounts(&self, gid: &[u8]) -> Result<Vec<String>> {
+        let set: BTreeSet<String> = self.members(gid)?.into_iter().map(|m| m.address).collect();
+        Ok(set.into_iter().collect())
+    }
+
+    /// This account's devices that are on its signed list but not yet in the conversation (the device that approved
+    /// a new device adds it to every conversation: claim key packages for the own address, keep these).
+    pub fn own_devices_missing(&self, gid: &[u8]) -> Result<Vec<String>> {
+        let have: Vec<String> =
+            self.members(gid)?.into_iter().filter(|m| m.address == self.identity.address).map(|m| m.device_id).collect();
+        Ok(self
+            .trust
+            .get(&self.identity.address)
+            .map(|k| k.list.devices.iter().map(|d| d.id.clone()).filter(|d| !have.contains(d)).collect())
+            .unwrap_or_default())
     }
 
     /// Random bytes from the provider (message ids, group ids, client ids).
@@ -132,7 +280,8 @@ impl Device {
     }
 
     /// Check a key package the directory handed out: its signature, the protocol version, the cipher suite, and that
-    /// its credential names exactly the address and device the directory said. Anything else is refused.
+    /// its credential names exactly the address and device the directory said. Anything else is refused. (Whether
+    /// the account's signed list names the device is [`Device::verify_listed_key_package`].)
     pub fn verify_key_package(&self, entry: &DirectoryEntry) -> Result<KeyPackage> {
         let expect = DeviceIdentity::new(&entry.address, &entry.device_id)?;
         let kp_in =
@@ -148,6 +297,23 @@ impl Device {
             return Err(CoreError::Refused(format!("the directory said {expect} but the key package is {got}")));
         }
         Ok(kp)
+    }
+
+    /// [`Device::verify_key_package`], and the device must be on its account's signed list with the key package's
+    /// signature key ([`CoreError::Untrusted`] otherwise; `NoList`: fetch `chat-identity` for the address first).
+    pub fn verify_listed_key_package(&self, entry: &DirectoryEntry) -> Result<KeyPackage> {
+        let kp = self.verify_key_package(entry)?;
+        self.trust
+            .check_device(&entry.address, &entry.device_id, kp.leaf_node().signature_key().as_slice())
+            .map_err(CoreError::Untrusted)?;
+        Ok(kp)
+    }
+
+    fn credential(&self) -> CredentialWithKey {
+        CredentialWithKey {
+            credential: BasicCredential::new(self.identity.to_bytes()).into(),
+            signature_key: self.signer.to_public_vec().into(),
+        }
     }
 
     // ---- conversations ----------------------------------------------------------------------------------------------
@@ -176,52 +342,125 @@ impl Device {
     pub fn epoch_authenticator(&self, gid: &[u8]) -> Result<Vec<u8>> {
         Ok(self.group(gid)?.epoch_authenticator().as_slice().to_vec())
     }
+    /// The conversation's name, request flag and inviter.
+    pub fn info(&self, gid: &[u8]) -> Result<GroupInfo> {
+        self.group(gid)?;
+        Ok(self.info.get(gid).cloned().unwrap_or_default())
+    }
+    /// The conversations waiting in Requests.
+    pub fn requests(&self) -> Vec<Vec<u8>> {
+        self.info.iter().filter(|(g, i)| i.request && self.groups.contains_key(*g)).map(|(g, _)| g.clone()).collect()
+    }
+    /// The person accepted a message request: the conversation moves to the list.
+    pub fn accept(&mut self, gid: &[u8]) -> Result<()> {
+        self.group(gid)?;
+        self.info.entry(gid.to_vec()).or_default().request = false;
+        Ok(())
+    }
+    /// The envelope that names a conversation (send it with [`Device::encrypt`]; this device's copy is set at once).
+    pub fn rename(&mut self, gid: &[u8], name: &str, ts: u64) -> Result<Envelope> {
+        self.group(gid)?;
+        let env = Envelope {
+            id: hearth_chat_format::ids::MessageId::from_random(self.random()?),
+            ts,
+            body: Body::GroupMeta { name: name.into() },
+        };
+        env.to_cbor()?;
+        self.info.entry(gid.to_vec()).or_default().name = name.to_string();
+        Ok(env)
+    }
+
+    /// Accounts this device shares an accepted conversation with (or its own): starting a conversation with one of
+    /// them is not a message request.
+    fn known_accounts(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        out.insert(self.identity.address.clone());
+        for (gid, g) in &self.groups {
+            if self.info.get(gid).map(|i| i.request).unwrap_or(false) {
+                continue;
+            }
+            for m in g.members() {
+                if let Ok(id) = identity_of(&m.credential) {
+                    out.insert(id.address);
+                }
+            }
+        }
+        out
+    }
+
+    fn check_size(g: &MlsGroup, more: &[DirectoryEntry]) -> Result<()> {
+        let mut accts: BTreeSet<String> = g.members().filter_map(|m| identity_of(&m.credential).ok()).map(|i| i.address).collect();
+        accts.extend(more.iter().map(|e| e.address.trim().to_lowercase()));
+        if accts.len() > MAX_GROUP_ACCOUNTS {
+            return Err(CoreError::TooManyMembers(accts.len()));
+        }
+        Ok(())
+    }
 
     /// Start a conversation with the devices of the key packages given (every device of every other account, and
-    /// this account's other devices). Answers what `chat-conversation-create` posts: the group id (16 random bytes),
-    /// the epoch after the commit, the Welcome and the device ids added. The conversation is this device's at once:
-    /// nobody else can race a commit into a group nobody else knows yet.
+    /// this account's other devices), each checked against its account's signed list. Answers what
+    /// `chat-conversation-create` posts: the group id (16 random bytes), the epoch after the commit, the Welcome and
+    /// the device ids added. The conversation is this device's at once: nobody else can race a commit into a group
+    /// nobody else knows yet.
     pub fn create(&mut self, entries: &[DirectoryEntry]) -> Result<Outgoing> {
-        let kps = entries.iter().map(|e| self.verify_key_package(e)).collect::<Result<Vec<_>>>()?;
+        let kps = entries.iter().map(|e| self.verify_listed_key_package(e)).collect::<Result<Vec<_>>>()?;
         if kps.is_empty() {
             return Err(CoreError::Refused("a conversation needs someone to talk to".into()));
+        }
+        let mut accts: BTreeSet<String> = entries.iter().map(|e| e.address.clone()).collect();
+        accts.insert(self.identity.address.clone());
+        if accts.len() > MAX_GROUP_ACCOUNTS {
+            return Err(CoreError::TooManyMembers(accts.len()));
         }
         let gid: [u8; 16] = self.random()?;
         let mut g =
             MlsGroup::new_with_group_id(&self.provider, &self.signer, &group_config(), GroupId::from_slice(&gid), self.credential())
                 .map_err(mls)?;
         let (_commit, welcome, _gi) = g.add_members(&self.provider, &self.signer, &kps).map_err(mls)?;
+        let (added, removed) = commit_claims(&g, g.pending_commit().ok_or(CoreError::Mls("no pending commit".into()))?)?;
         g.merge_pending_commit(&self.provider).map_err(mls)?;
         let out = Outgoing {
             group_id: gid.to_vec(),
             epoch: g.epoch().as_u64(),
             commit: vec![],
             welcome: Some(welcome.to_bytes().map_err(mls)?),
-            added: entries.iter().map(|e| e.device_id.clone()).collect(),
-            removed: vec![],
+            added: ids(&added),
+            removed: ids(&removed),
         };
         self.groups.insert(gid.to_vec(), g);
+        self.info.insert(gid.to_vec(), GroupInfo::default());
         Ok(out)
     }
 
-    /// Add devices to a conversation: a commit made at the current epoch, pending until the server says yes.
+    fn outgoing(g: &MlsGroup, gid: &[u8], epoch: u64, commit: MlsMessageOut, welcome: Option<MlsMessageOut>) -> Result<Outgoing> {
+        let (added, removed) = commit_claims(g, g.pending_commit().ok_or(CoreError::Mls("no pending commit".into()))?)?;
+        Ok(Outgoing {
+            group_id: gid.to_vec(),
+            epoch,
+            commit: commit.to_bytes().map_err(mls)?,
+            welcome: welcome.map(|w| w.to_bytes().map_err(mls)).transpose()?,
+            added: ids(&added),
+            removed: ids(&removed),
+        })
+    }
+
+    /// Add devices to a conversation (each checked against its account's signed list; at most
+    /// [`MAX_GROUP_ACCOUNTS`] people after it): a commit made at the current epoch, pending until the server says yes.
+    /// Proposals waiting in this epoch (a member's leave) go into the same commit, and into its claim.
     pub fn add(&mut self, gid: &[u8], entries: &[DirectoryEntry]) -> Result<Outgoing> {
-        let kps = entries.iter().map(|e| self.verify_key_package(e)).collect::<Result<Vec<_>>>()?;
+        let kps = entries.iter().map(|e| self.verify_listed_key_package(e)).collect::<Result<Vec<_>>>()?;
+        if kps.is_empty() {
+            return Err(CoreError::Refused("nobody to add".into()));
+        }
         let (provider, signer) = (&self.provider, &self.signer);
         let g = self.groups.get_mut(gid).ok_or(CoreError::UnknownGroup)?;
         if !g.is_active() {
             return Err(CoreError::NotMember);
         }
+        Self::check_size(g, entries)?;
         let epoch = g.epoch().as_u64();
         let (commit, welcome, _gi) = g.add_members(provider, signer, &kps).map_err(mls)?;
-        Ok(Outgoing {
-            group_id: gid.to_vec(),
-            epoch,
-            commit: commit.to_bytes().map_err(mls)?,
-            welcome: Some(welcome.to_bytes().map_err(mls)?),
-            added: entries.iter().map(|e| e.device_id.clone()).collect(),
-            removed: vec![],
-        })
+        Self::outgoing(g, gid, epoch, commit, Some(welcome))
     }
 
     /// Remove devices (by device id) from a conversation: a commit, pending until the server says yes.
@@ -244,15 +483,21 @@ impl Device {
             idx.push(m.index);
         }
         let epoch = g.epoch().as_u64();
-        let (commit, _w, _gi) = g.remove_members(provider, signer, &idx).map_err(mls)?;
-        Ok(Outgoing {
-            group_id: gid.to_vec(),
-            epoch,
-            commit: commit.to_bytes().map_err(mls)?,
-            welcome: None,
-            added: vec![],
-            removed: device_ids.to_vec(),
-        })
+        let (commit, welcome, _gi) = g.remove_members(provider, signer, &idx).map_err(mls)?;
+        Self::outgoing(g, gid, epoch, commit, welcome)
+    }
+
+    /// Remove a person: every device of the address (a commit).
+    pub fn remove_account(&mut self, gid: &[u8], address: &str) -> Result<Outgoing> {
+        let address = address.trim().to_lowercase();
+        if address == self.identity.address {
+            return Err(CoreError::Refused("to take this account out, leave".into()));
+        }
+        let devs: Vec<String> = self.members(gid)?.into_iter().filter(|m| m.address == address).map(|m| m.device_id).collect();
+        if devs.is_empty() {
+            return Err(CoreError::Refused(format!("{address} is not in the conversation")));
+        }
+        self.remove(gid, &devs)
     }
 
     /// Refresh this device's keys in a conversation (post-compromise security: after it, a stolen old key reads
@@ -265,8 +510,66 @@ impl Device {
         }
         let epoch = g.epoch().as_u64();
         let bundle = g.self_update(provider, signer, LeafNodeParameters::default()).map_err(mls)?;
-        let commit = bundle.into_commit().to_bytes().map_err(mls)?;
-        Ok(Outgoing { group_id: gid.to_vec(), epoch, commit, welcome: None, added: vec![], removed: vec![] })
+        let commit = bundle.into_commit();
+        Self::outgoing(g, gid, epoch, commit, None)
+    }
+
+    /// Leave a conversation: proposals that remove this device and the account's other devices in it, one per
+    /// device, to post with `chat-proposal`. Another member commits them ([`Device::commit_pending`]); this device
+    /// learns it is out when that commit arrives (`removed_me`). A proposal belongs to its epoch: if the conversation
+    /// moves on first, leave again.
+    pub fn leave(&mut self, gid: &[u8]) -> Result<Vec<Proposal>> {
+        let (provider, signer) = (&self.provider, &self.signer);
+        let me = self.identity.clone();
+        let g = self.groups.get_mut(gid).ok_or(CoreError::UnknownGroup)?;
+        if !g.is_active() {
+            return Err(CoreError::NotMember);
+        }
+        let epoch = g.epoch().as_u64();
+        let mut out = vec![];
+        let siblings: Vec<LeafNodeIndex> = g
+            .members()
+            .filter_map(|m| identity_of(&m.credential).ok().map(|i| (m.index, i)))
+            .filter(|(_, i)| i.address == me.address && i.device_id != me.device_id)
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in siblings {
+            let (msg, _r) = g.propose_remove_member(provider, signer, idx).map_err(mls)?;
+            out.push(Proposal { group_id: gid.to_vec(), epoch, body: msg.to_bytes().map_err(mls)? });
+        }
+        let msg = g.leave_group(provider, signer).map_err(mls)?;
+        out.push(Proposal { group_id: gid.to_vec(), epoch, body: msg.to_bytes().map_err(mls)? });
+        Ok(out)
+    }
+
+    /// Are there proposals waiting in this epoch (a member's leave) for a commit?
+    pub fn has_pending_proposals(&self, gid: &[u8]) -> Result<bool> {
+        Ok(self.group(gid)?.pending_proposals().next().is_some())
+    }
+
+    /// Commit the proposals waiting in this epoch (whichever member sees them first does; a 409 means another did).
+    /// `None` when there is nothing to commit, or when the only proposals are this device's own leave.
+    pub fn commit_pending(&mut self, gid: &[u8]) -> Result<Option<Outgoing>> {
+        let (provider, signer) = (&self.provider, &self.signer);
+        let me = self.identity.device_id.clone();
+        let g = self.groups.get_mut(gid).ok_or(CoreError::UnknownGroup)?;
+        if !g.is_active() {
+            return Err(CoreError::NotMember);
+        }
+        if g.pending_proposals().next().is_none() {
+            return Ok(None);
+        }
+        // a leaving device cannot commit its own removal
+        let own_leave = g.pending_proposals().any(|p| match p.proposal() {
+            Proposal_::Remove(r) => g.member(r.removed()).and_then(|c| identity_of(c).ok()).map(|i| i.device_id == me).unwrap_or(false),
+            _ => false,
+        });
+        if own_leave {
+            return Ok(None);
+        }
+        let epoch = g.epoch().as_u64();
+        let (commit, welcome, _gi) = g.commit_to_pending_proposals(provider, signer).map_err(mls)?;
+        Self::outgoing(g, gid, epoch, commit, welcome).map(Some)
     }
 
     /// The server accepted the pending commit: merge it (the conversation moves to the next epoch).
@@ -295,16 +598,32 @@ impl Device {
         Ok((m.to_bytes().map_err(mls)?, epoch))
     }
 
-    /// Join from a Welcome (a `welcome` item of `chat-changes`): answers the group id.
+    /// Join from a Welcome (a `welcome` item of `chat-changes`): answers the group id. The conversation is a message
+    /// request when `server_says_request` (the server's flag, from the person's settings) or when the inviting
+    /// account shares no accepted conversation with this device.
     pub fn join(&mut self, welcome: &[u8]) -> Result<Vec<u8>> {
+        self.join_flagged(welcome, false)
+    }
+
+    pub fn join_flagged(&mut self, welcome: &[u8], server_says_request: bool) -> Result<Vec<u8>> {
         let msg = MlsMessageIn::tls_deserialize_exact(welcome).map_err(|e| CoreError::Refused(format!("not an MLS message: {e:?}")))?;
         let MlsMessageBodyIn::Welcome(w) = msg.extract() else { return Err(CoreError::Refused("not a Welcome".into())) };
-        let g = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None)
-            .map_err(mls)?
-            .into_group(&self.provider)
-            .map_err(mls)?;
+        let staged = StagedWelcome::new_from_welcome(&self.provider, &join_config(), w, None).map_err(mls)?;
+        let inviter = staged.welcome_sender().map_err(mls).and_then(|l| identity_of(l.credential())).ok();
+        let g = staged.into_group(&self.provider).map_err(mls)?;
         let gid = g.group_id().as_slice().to_vec();
+        if g.members().filter_map(|m| identity_of(&m.credential).ok()).map(|i| i.address).collect::<BTreeSet<_>>().len()
+            > MAX_GROUP_ACCOUNTS
+        {
+            // joined by MLS, but more people than a conversation holds: refuse to keep it
+            let mut g = g;
+            g.delete(self.provider.storage()).map_err(mls)?;
+            return Err(CoreError::TooManyMembers(MAX_GROUP_ACCOUNTS + 1));
+        }
+        let known = self.known_accounts();
+        let request = server_says_request || inviter.as_ref().map(|i| !known.contains(&i.address)).unwrap_or(true);
         self.groups.insert(gid.clone(), g);
+        self.info.insert(gid.clone(), GroupInfo { name: String::new(), request, inviter });
         Ok(gid)
     }
 
@@ -328,24 +647,16 @@ impl Device {
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(a) => {
                 let envelope = Envelope::open(&a.into_bytes())?;
+                if let Body::GroupMeta { name } = &envelope.body {
+                    self.info.entry(gid.to_vec()).or_default().name = name.clone();
+                }
                 Ok(Event::Message { group_id: gid.to_vec(), sender, envelope, epoch })
             }
             ProcessedMessageContent::StagedCommitMessage(sc) => {
                 // who the commit adds and removes, from the commit itself
-                let added = sc
-                    .add_proposals()
-                    .map(|p| identity_of(p.add_proposal().key_package().leaf_node().credential()))
-                    .collect::<Result<Vec<_>>>()?;
-                let removed = sc
-                    .remove_proposals()
-                    .map(|p| {
-                        let idx = p.remove_proposal().removed();
-                        g.member(idx).ok_or_else(|| CoreError::Refused("a removal of nobody".into())).and_then(identity_of)
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let (added, removed) = commit_claims(g, &sc)?;
                 if let Some((c_add, c_rem)) = claimed {
-                    let mut a: Vec<String> = added.iter().map(|i| i.device_id.clone()).collect();
-                    let mut r: Vec<String> = removed.iter().map(|i| i.device_id.clone()).collect();
+                    let (mut a, mut r) = (ids(&added), ids(&removed));
                     let (mut ca, mut cr) = (c_add.to_vec(), c_rem.to_vec());
                     a.sort();
                     r.sort();
@@ -358,9 +669,45 @@ impl Device {
                         )));
                     }
                 }
+                // the size cap holds for commits made by others too
+                let mut accts: BTreeSet<String> = g.members().filter_map(|m| identity_of(&m.credential).ok()).map(|i| i.address).collect();
+                for r in &removed {
+                    if !g.members().filter_map(|m| identity_of(&m.credential).ok()).any(|i| i.address == r.address && !removed.contains(&i))
+                    {
+                        accts.remove(&r.address);
+                    }
+                }
+                accts.extend(added.iter().map(|a| a.address.clone()));
+                if accts.len() > MAX_GROUP_ACCOUNTS {
+                    return Err(CoreError::TooManyMembers(accts.len()));
+                }
                 let removed_me = sc.self_removed() || removed.contains(&me);
                 g.merge_staged_commit(provider, *sc).map_err(mls)?;
-                Ok(Event::Commit { group_id: gid.to_vec(), by: sender, epoch: g.epoch().as_u64(), added, removed, removed_me })
+                let problems = added
+                    .iter()
+                    .filter_map(|a| {
+                        let key = g
+                            .members()
+                            .find(|m| identity_of(&m.credential).map(|i| i == *a).unwrap_or(false))
+                            .map(|m| m.signature_key.clone())
+                            .unwrap_or_default();
+                        self.trust.check_device(&a.address, &a.device_id, &key).err()
+                    })
+                    .collect();
+                Ok(Event::Commit { group_id: gid.to_vec(), by: sender, epoch: g.epoch().as_u64(), added, removed, removed_me, problems })
+            }
+            ProcessedMessageContent::ProposalMessage(qp) => {
+                let removes = match qp.proposal() {
+                    Proposal_::Remove(r) => g.member(r.removed()).map(identity_of).transpose()?.into_iter().collect(),
+                    _ => vec![],
+                };
+                let what = format!("{:?}", qp.proposal().proposal_type());
+                if removes.is_empty() {
+                    // only removals (leaves) are proposed in format v1; anything else is not kept
+                    return Ok(Event::Ignored { group_id: gid.to_vec(), what: format!("a {what} proposal") });
+                }
+                g.store_pending_proposal(provider.storage(), *qp).map_err(mls)?;
+                Ok(Event::Proposal { group_id: gid.to_vec(), by: sender, removes, epoch })
             }
             other => Ok(Event::Ignored { group_id: gid.to_vec(), what: format!("{other:?}").chars().take(40).collect() }),
         }
@@ -368,13 +715,25 @@ impl Device {
 
     // ---- saved state ---------------------------------------------------------------------------------------------------
 
-    /// The whole state as bytes (private keys included: the platform stores them encrypted, never on the server).
+    /// The whole state as bytes (private keys included: the platform keeps them in its encrypted store, never on the
+    /// server). Format v1 revision M1 adds `info`, `trust` and `account`; an M0 state (without them) still restores.
     pub fn save(&self) -> Vec<u8> {
-        use ciborium::value::Value;
         let values = self.provider.storage().values.read().expect("storage lock");
         let mut kv: Vec<(&Vec<u8>, &Vec<u8>)> = values.iter().collect();
         kv.sort();
-        let rec = hearth_chat_format::cbor::map(vec![
+        let info = self
+            .info
+            .iter()
+            .map(|(g, i)| {
+                let mut f =
+                    vec![("gid", Value::Bytes(g.clone())), ("name", Value::Text(i.name.clone())), ("request", Value::Bool(i.request))];
+                if let Some(inv) = &i.inviter {
+                    f.push(("inviter", Value::Bytes(inv.to_bytes())));
+                }
+                cbor::map(f)
+            })
+            .collect();
+        let mut rec = vec![
             ("v", Value::Integer(1.into())),
             ("identity", Value::Bytes(self.identity.to_bytes())),
             ("sigkey", Value::Bytes(self.signer.to_public_vec())),
@@ -383,13 +742,16 @@ impl Device {
                 "storage",
                 Value::Array(kv.into_iter().map(|(k, v)| Value::Array(vec![Value::Bytes(k.clone()), Value::Bytes(v.clone())])).collect()),
             ),
-        ]);
-        hearth_chat_format::cbor::to_vec(&rec)
+            ("info", Value::Array(info)),
+            ("trust", Value::Bytes(self.trust.to_cbor())),
+        ];
+        if let Some(a) = &self.account {
+            rec.push(("account", Value::Bytes(a.to_bytes().expect("a list that was valid stays valid"))));
+        }
+        cbor::to_vec(&cbor::map(rec))
     }
 
     pub fn restore(b: &[u8]) -> Result<Self> {
-        use ciborium::value::Value;
-        use hearth_chat_format::cbor;
         let st = |w: &str| CoreError::State(w.to_string());
         let m = cbor::from_slice(b)?;
         if cbor::get_uint(&m, "v")? != 1 {
@@ -425,12 +787,41 @@ impl Device {
                 groups.insert(gid.clone(), group);
             }
         }
-        Ok(Device { identity, provider, signer, groups })
+        let mut info = BTreeMap::new();
+        if let Some(Value::Array(is)) = cbor::get(&m, "info") {
+            for i in is {
+                let inviter = match cbor::get(i, "inviter") {
+                    Some(Value::Bytes(b)) => Some(DeviceIdentity::from_bytes(b)?),
+                    _ => None,
+                };
+                info.insert(
+                    cbor::get_bytes(i, "gid")?,
+                    GroupInfo {
+                        name: cbor::get_text(i, "name")?,
+                        request: matches!(cbor::get(i, "request"), Some(Value::Bool(true))),
+                        inviter,
+                    },
+                );
+            }
+        }
+        let trust = match cbor::get(&m, "trust") {
+            Some(Value::Bytes(t)) => TrustStore::from_cbor(t)?,
+            _ => TrustStore::default(),
+        };
+        let account = match cbor::get(&m, "account") {
+            Some(Value::Bytes(a)) => Some(AccountIdentity::from_bytes(a)?),
+            _ => None,
+        };
+        Ok(Device { identity, provider, signer, groups, info, trust, account })
     }
 
     /// Forget a conversation on this device (after it was removed, or left).
     pub fn forget(&mut self, gid: &[u8]) -> Result<()> {
         let mut g = self.groups.remove(gid).ok_or(CoreError::UnknownGroup)?;
+        self.info.remove(gid);
         g.delete(self.provider.storage()).map_err(mls)
     }
 }
+
+// OpenMLS's proposal enum, named apart from this crate's `Proposal` (the bytes to post).
+use openmls::prelude::Proposal as Proposal_;
