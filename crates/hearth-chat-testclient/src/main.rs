@@ -518,7 +518,11 @@ fn add_addresses(api: &Api, st: &mut State, gid: &[u8], addrs: &[String], only: 
         if entries.is_empty() {
             return Err("every listed device of those addresses is in the conversation already".into());
         }
-        st.device.add(&gid2, &entries).map_err(|e| e.to_string())
+        let o = st.device.add(&gid2, &entries).map_err(|e| e.to_string())?;
+        if !o.skipped.is_empty() {
+            println!("skipped {}: not on their account's signed device list", o.skipped.join(","));
+        }
+        Ok(o)
     };
     let o = make(st)?;
     post_commit(api, st, gid, o, &make)
@@ -681,6 +685,15 @@ fn run(args: Vec<String>) -> Res<i32> {
             } else {
                 let signed = st.device.create_account_identity("cli", &label, now_ms()).map_err(|e| e.to_string())?;
                 publish_identity(&api, &st, &signed)?;
+                // set up again with a new identity: the account's devices the relay still holds that the new list does
+                // not name are removed (docs/format-v1.md section 8.5)
+                let devs = api.ok("GET", "/chat/devices", Some(&id), None)?;
+                let ids: Vec<String> =
+                    devs["items"].as_array().into_iter().flatten().filter_map(|d| d["device_id"].as_str().map(String::from)).collect();
+                for old in st.device.stale_own_devices(&ids) {
+                    api.ok("DELETE", &format!("/chat/devices/{old}"), Some(&id), None)?;
+                    println!("removed-device {old}: this account's device from before, not on the new signed list");
+                }
             }
             st.save()?;
             let up = api.ok("POST", "/chat/keypackages", Some(&id), Some(&json!({"key_packages": kps, "last_resort": lr})))?;
@@ -738,8 +751,12 @@ fn run(args: Vec<String>) -> Res<i32> {
             let entries: Vec<DirectoryEntry> =
                 claim(&api, &st, &addrs)?.into_iter().filter(|e| e.device_id != st.device.device_id()).collect();
             let o = match st.device.create(&entries) {
+                Ok(o) if !o.skipped.is_empty() => {
+                    println!("skipped {}: not on their account's signed device list", o.skipped.join(","));
+                    o
+                }
                 Ok(o) => o,
-                Err(e @ CoreError::Untrusted(_)) => {
+                Err(e @ (CoreError::Untrusted(_) | CoreError::NoCurrentDevice(_))) => {
                     println!("refused {e}");
                     return Ok(4);
                 }

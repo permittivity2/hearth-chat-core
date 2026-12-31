@@ -58,6 +58,9 @@ pub enum CoreError {
     /// An account's device list is signed by another identity key than the one this device knows: the "safety number
     /// changed" notice; nothing changes until the person accepts it.
     IdentityChanged(String),
+    /// None of the devices the relay holds for this account is on its current signed list: the person has no current
+    /// chat device (they must set chat up again, or approve a device).
+    NoCurrentDevice(String),
     /// More than [`MAX_GROUP_ACCOUNTS`] accounts in one conversation.
     TooManyMembers(usize),
 }
@@ -74,6 +77,10 @@ impl std::fmt::Display for CoreError {
             CoreError::State(e) => write!(f, "saved state: {e}"),
             CoreError::Untrusted(p) => write!(f, "untrusted device: {p}"),
             CoreError::IdentityChanged(a) => write!(f, "the safety number with {a} changed: their identity key is new"),
+            CoreError::NoCurrentDevice(a) => write!(
+                f,
+                "{a} has no current chat device: none of the devices the relay holds for them is on their signed device list (they must set chat up again)"
+            ),
             CoreError::TooManyMembers(n) => write!(f, "{n} people is more than a conversation holds ({MAX_GROUP_ACCOUNTS})"),
         }
     }

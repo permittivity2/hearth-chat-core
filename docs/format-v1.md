@@ -69,8 +69,15 @@ Before using a key package a client MUST check, and refuse the entry otherwise:
 3. its cipher suite is the one of section 2;
 4. its credential (section 3) names exactly `address` and `device_id` of the entry;
 5. **(revision M1)** the account's signed device list (section 8) names `device_id` with the key package's signature key
-   (the leaf node's `signature_key`). A client that has no list for the address fetches it (`chat-identity`) first;
-   an entry the list does not name is a **ghost device** and is refused: no conversation is made or changed with it.
+   (the leaf node's `signature_key`). A client that has no list for the address fetches it (`chat-identity`) first.
+   - A device the list names with **another key** is refused, and so is the whole change: a swapped key is an attack.
+   - A device the list **does not name** is **skipped** (2026-12-31): it is never added, and the change goes ahead
+     with the account's listed devices. Such a device is stale (left over from before the person set chat up again,
+     section 8.5) or not approved yet -- or a device the relay made up, which is then simply never added. The reference
+     core reports the skipped ids (`skipped`; `skipped_devices` in the WASM and mobile answers; informative, never
+     posted as a member).
+   - An account (other than the client's own) left with **no listed device** in the claim makes the change fail with
+     "<address> has no current chat device ... (they must set chat up again)".
 
 `chat-keypackages-claim` also answers `refused` (revision M1): addresses whose chat settings do not let the caller
 start a conversation (`docs/relay-contract-m1.md`).
@@ -220,6 +227,24 @@ signature key -- when it starts or changes a conversation (section 4 rule 5), wh
 someone. A member whose account's list is unknown, or does not name it, or names it with another key, makes the
 client fetch that account's list again (its copy may be older than the account's newest); what is still unlisted
 after the fetch is a ghost device: the client warns and removes it by commit.
+
+### 8.5 Setting chat up again (revision M1, 2026-12-31)
+
+A person who sets chat up again on an account -- a reinstall, chat forgotten on a phone, a cleared browser -- with no
+device left that holds the identity key makes a **new identity** (a new key and a list of version 1 naming the new
+device). The relay still holds the account's old devices and hands out their key packages until they are removed. The
+new device, right after setting up:
+1. registers (`chat-device-add`), makes its identity and publishes it (`chat-identity-set`);
+2. asks the relay for the account's devices (`chat-devices`);
+3. passes their ids to `Device::stale_own_devices` (WASM `stale_own_devices(devices_json)`, mobile
+   `staleOwnDevices`): the ones not on the new list, never itself;
+4. removes each (`chat-device-remove`, DELETE `/chat/devices/{id}`).
+Until step 4 (or when it fails), other clients skip those devices (section 4 rule 5), so chats with the person work.
+People who knew the old identity see "<address>'s safety number changed" and accept it (section 8.3). In existing
+conversations the old devices are **stale members**: left out of the conversation's member view
+(`Device::listed_members`; `members` in the WASM conversation answer, with `all_members` and `stale_devices` beside
+it), and any member removes them by commit (`Device::remove_stale`). A Welcome or commit that names stale devices is
+not refused for that; they are simply not shown as members.
 
 ## 9. Safety numbers
 

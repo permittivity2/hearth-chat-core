@@ -161,6 +161,26 @@ check(JSON.parse(store2.status(now(), BOOT)).resumable === true, 'daily: a reope
 store2.lock_hard();
 check(JSON.parse(store2.status(now(), BOOT)).resumable === false, 'lock_hard: a reload needs the passcode again');
 
+// a device of ann's account the relay holds but her signed list does not name (left over from an earlier setup):
+// a new chat with ann skips it; ann's client finds it among the relay's devices and removes it
+const oldAnn = api(ann.address, null, 'POST', '/chat/devices', { label: 'old', kind: 'web' }).device_id;
+const oldClient = new w.ChatClient(ann.address, oldAnn);
+api(ann.address, oldAnn, 'POST', '/chat/keypackages', JSON.parse(oldClient.key_packages_body(1)));
+const dan = await device('dan@example.com', 'owl frog octopus turkey marmot raccoon scorpion grasshopper ant');
+trust(dan, ['ann@example.com']);
+const claim3 = api(dan.address, dan.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['ann@example.com'] });
+const c3 = JSON.parse(dan.client.create_conversation(JSON.stringify(claim3)));
+check(c3.skipped_devices.length === 1 && c3.skipped_devices[0] === oldAnn && c3.devices.includes(ann.device_id),
+  'a new chat skips the account\'s unlisted device and reaches its listed one');
+api(dan.address, dan.device_id, 'POST', '/chat/conversations', c3);
+const stale = JSON.parse(ann.client.stale_own_devices(JSON.stringify(api(ann.address, ann.device_id, 'GET', '/chat/devices'))));
+check(stale.length === 1 && stale[0] === oldAnn, 'ann\'s client names her unlisted device the relay still holds');
+for (const d of stale) api(ann.address, ann.device_id, 'DELETE', `/chat/devices/${d}`);
+const after = api(dan.address, dan.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['ann@example.com'] });
+check(after.key_packages.every((k) => k.device_id !== oldAnn), 'removed: the relay hands out nothing of it any more');
+const conv = JSON.parse(dan.client.conversations()).find((c) => c.group_id === c3.group_id);
+check(Array.isArray(conv.stale_devices) && Array.isArray(conv.all_members) && conv.members.length === 2, 'the conversation view carries members, all_members, stale_devices');
+
 // nothing in clear: not on the relay, not in the stores' records
 const relayBytes = relay.dump();
 check(!relayBytes.includes(CANARY), 'the canary is in none of the relay\'s bytes');
