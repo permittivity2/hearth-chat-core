@@ -475,10 +475,11 @@ fn sync_now(cx: &Cx, st: &mut State, no_commit: bool) -> R<usize> {
         if let Some(c) = page["cursor"].as_str() {
             st.cursor = c.to_string();
         }
+        // saved before the ack: the server may delete what every device acked, so a device acks only what it kept
+        st.save()?;
         if !items.is_empty() {
             cx.api.ok("POST", "/chat/ack", Some(&id), Some(&json!({"cursor": st.cursor})))?;
         }
-        st.save()?;
         if !no_commit {
             for g in &touched {
                 let d = st.dev()?;
