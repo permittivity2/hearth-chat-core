@@ -10,11 +10,13 @@
 //!   new ADDRESS... [--name N]          send C|ADDRESS [--reply ID]  (the text on standard input)
 //!   read C [--since N] [--limit N] [--follow] [--offline]       sync | wait [--timeout N]
 //!   members C | add C ADDRESS... | remove C ADDRESS... | remove-stale C | leave C | name C  (the name on standard input)
+//!   replace C [--confirm|--decline]    a Welcome into another copy of a conversation this device is in
 //!   verify ADDRESS [--mark] | devices | approve DEVICE KEY [--label L] | revoke DEVICE
 //!   serve                              JSON lines on standard input and output (hearth-cli's interactive and watch)
 //! ```
 
 mod api;
+mod keyring;
 mod out;
 mod state;
 mod tty;
@@ -126,7 +128,8 @@ struct Args {
 }
 impl Args {
     fn parse(v: &[String]) -> R<Args> {
-        const FLAGS: [&str; 7] = ["--join", "--mark", "--follow", "--offline", "--accept-new-identity", "--no-commit", "--all"];
+        const FLAGS: [&str; 9] =
+            ["--join", "--mark", "--follow", "--offline", "--accept-new-identity", "--no-commit", "--all", "--confirm", "--decline"];
         let mut a = Args { pos: vec![], opts: vec![], flags: vec![] };
         let mut it = v.iter();
         while let Some(x) = it.next() {
@@ -297,7 +300,7 @@ fn retire_stale_own_devices(cx: &Cx, st: &State) -> R<()> {
         .filter(|d| d["revoked_at"].is_null() && !d["revoked"].as_bool().unwrap_or(false))
         .filter_map(|d| d["device_id"].as_str().map(String::from))
         .collect();
-    for old in st.dev()?.stale_own_devices(&ids) {
+    for old in st.dev()?.stale_own_devices(&ids).map_err(s)? {
         match cx.api.call("DELETE", &format!("/chat/devices/{old}"), Some(&id), None)? {
             Answer::Ok(_) | Answer::Refused(404, _) => {}
             Answer::Refused(c, v) => {
@@ -386,9 +389,34 @@ fn accounts_of(ids: &[hearth_chat_core::format::credential::DeviceIdentity]) -> 
 /// One event in: kept in the store and printed.
 fn take_event(cx: &Cx, st: &mut State, e: &Event) -> R<()> {
     match e {
-        Event::Joined { group_id, members, inviter, request, .. } => {
+        Event::Joined { group_id, members, inviter, replaced: Some(r), .. } if r.needs_confirmation => {
+            // a Welcome over this device's LIVE state: kept aside, nothing replaced (fable-1 F4)
+            let g = gid_text(group_id);
+            let from = inviter.as_ref().map(|i| i.to_string()).unwrap_or_default();
+            st.record(&g, json!({"kind": "notice", "what": "replace-pending", "from": from, "ts": now_ms()}), true)?;
+            cx.out.emit(
+                json!({"type": "replace-pending", "conversation": g, "from": from, "previous_epoch": r.previous_epoch,
+                       "previous_with": accounts_of(&r.previous_members), "with": accounts_of(members)}),
+                Some(format!(
+                    "[{}] {from} welcomed this device into ANOTHER copy of this conversation (with {}; yours is with {}). \
+                     Legitimate when you were removed and added back while away; a member's fork otherwise. Nothing changed: \
+                     hearth-cli chat replace {g} --confirm (switch) or --decline (keep yours)",
+                    label(st, &g),
+                    accounts_of(members).join(", "),
+                    accounts_of(&r.previous_members).join(", "),
+                )),
+            );
+        }
+        Event::Joined { group_id, members, inviter, request, replaced, .. } => {
             let g = gid_text(group_id);
             let from = inviter.as_ref().map(|i| i.address.clone()).unwrap_or_default();
+            if let Some(r) = replaced {
+                cx.out.emit(
+                    json!({"type": "replaced", "conversation": g, "from": from, "previous_epoch": r.previous_epoch,
+                           "previous_with": accounts_of(&r.previous_members), "with": accounts_of(members)}),
+                    Some(format!("[{}] {from} added this device back: the conversation's state was replaced", label(st, &g))),
+                );
+            }
             st.record(&g, json!({"kind": "notice", "what": "joined", "from": from, "ts": now_ms()}), false)?;
             let mut c = st.conv(&g)?;
             c["request"] = json!(*request);
@@ -490,11 +518,17 @@ fn take_event(cx: &Cx, st: &mut State, e: &Event) -> R<()> {
 
 /// Fetch and take everything after the cursor (under the profile's lock), ack, commit members' leaves, refill key packages.
 fn sync_now(cx: &Cx, st: &mut State, no_commit: bool) -> R<usize> {
+    flush_outbox(cx, st)?;
     let mut n = 0;
     loop {
         let id = st.device_id()?;
         let page = cx.api.ok("GET", &format!("/chat/changes?since={}", st.cursor), Some(&id), None)?;
         let items = page["items"].as_array().cloned().unwrap_or_default();
+        // a hostile relay must not make this client decode without bound (the core caps each item too)
+        let total: usize = items.iter().map(|it| it["body"].as_str().map(|b| b.len() / 4 * 3).unwrap_or(0)).sum();
+        if total > hearth_chat_core::MAX_PAGE_BYTES {
+            return Err(Fail(FAIL, format!("the relay answered a page of about {total} bytes, over the {} a client takes", hearth_chat_core::MAX_PAGE_BYTES)));
+        }
         let mut touched: Vec<Vec<u8>> = vec![];
         let mut results = vec![];
         for it in &items {
@@ -599,14 +633,111 @@ fn refill_key_packages(cx: &Cx, st: &mut State) -> R<()> {
 
 type Remake<'a> = &'a dyn Fn(&mut State) -> R<Outgoing>;
 
-/// Post a commit; on 409 (the conversation moved on) drop it, sync, make it again, retry.
+// ---- the outbox: what is saved BEFORE it is posted ---------------------------------------------------------------------
+//
+// Every post that moves this device's MLS state (a message: the sender ratchet; a commit: the pending commit; a new
+// conversation) is written into the store's `outbox` namespace together with the moved state, and only then posted
+// (0.1.2, fable-1 F6: 0.1.1 saved after the post, so a crash in between reused a ratchet generation and lost the next
+// message for everyone). A process killed between the save and the post leaves the entry: the next run posts the SAME
+// bytes again, a message with the same `client_id` (the relay answers the first post's number and stores nothing
+// twice), before it fetches anything.
+
+const OUTBOX: &str = "outbox";
+
+fn outbox_put(st: &mut State, key: &str, entry: &Value) -> R<()> {
+    st.store.put(OUTBOX, key.as_bytes(), entry.to_string().as_bytes()).map_err(s)?;
+    Ok(())
+}
+
+fn outbox_done(st: &mut State, key: &str) -> R<()> {
+    st.store.delete(OUTBOX, key.as_bytes()).map_err(s)?;
+    Ok(())
+}
+
+/// Tests only (a `test-hooks` build): `HEARTH_CHAT_TEST_KILL_BEFORE_POST=message|commit|create` kills this process with
+/// SIGKILL right after the save, before the post -- the crash the outbox is for.
+fn test_kill_point(_what: &str) {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var("HEARTH_CHAT_TEST_KILL_BEFORE_POST").map(|v| v == _what).unwrap_or(false) {
+        // SAFETY: a signal to ourselves
+        unsafe { libc::kill(libc::getpid(), libc::SIGKILL) };
+    }
+}
+
+/// Post again what a run before this one saved and did not see answered (called before every fetch).
+fn flush_outbox(cx: &Cx, st: &mut State) -> R<()> {
+    let entries = st.store.list(OUTBOX).map_err(s)?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let id = st.device_id()?;
+    for (k, v) in entries {
+        let key = String::from_utf8_lossy(&k).to_string();
+        let e: Value = serde_json::from_slice(&v).unwrap_or(Value::Null);
+        let (path, body, kind, g) =
+            (e["path"].as_str().unwrap_or(""), &e["body"], e["kind"].as_str().unwrap_or(""), e["conversation"].as_str().unwrap_or(""));
+        if path.is_empty() {
+            outbox_done(st, &key)?;
+            continue;
+        }
+        let answer = cx.api.call("POST", path, Some(&id), Some(body))?;
+        match (kind, answer) {
+            ("message", Answer::Ok(v)) => {
+                let n = keep_sent(st, g, e["record"].clone())?;
+                cx.out.emit(
+                    json!({"type": "sent", "conversation": g, "n": n, "id": e["record"]["id"], "seq": v["seq"], "recovered": true}),
+                    Some(format!("sent to {} (a message an interrupted run had not posted)", label(st, g))),
+                );
+            }
+            ("commit", Answer::Ok(v)) => {
+                let gid = gid_bytes(g)?;
+                if st.dev()?.has_group(&gid) && st.dev()?.has_pending_commit(&gid).unwrap_or(false) {
+                    st.dev_mut()?.commit_accepted(&gid).map_err(s)?;
+                }
+                cx.out.emit(
+                    json!({"type": "committed", "conversation": g, "epoch": v["epoch"], "recovered": true}),
+                    Some(format!("[{}] done (a change an interrupted run had not posted): epoch {}", label(st, g), v["epoch"])),
+                );
+            }
+            ("create", Answer::Ok(_)) => cx.out.emit(
+                json!({"type": "conversation", "conversation": g, "recovered": true}),
+                Some(format!("conversation {g} posted (an interrupted run had not)")),
+            ),
+            (_, Answer::Ok(_)) => {}
+            (_, Answer::Refused(c, v)) => {
+                if kind == "commit" {
+                    let gid = gid_bytes(g)?;
+                    if st.dev()?.has_group(&gid) && st.dev()?.has_pending_commit(&gid).unwrap_or(false) {
+                        st.dev_mut()?.commit_refused(&gid).map_err(s)?;
+                    }
+                }
+                cx.out.emit(
+                    json!({"type": "not-sent", "conversation": g, "what": kind, "status": c, "error": v["error"]}),
+                    Some(format!("[{}] what an interrupted run had saved was refused ({c}): {}", label(st, g), v["error"].as_str().unwrap_or("?"))),
+                );
+            }
+        }
+        outbox_done(st, &key)?;
+        st.save()?;
+    }
+    Ok(())
+}
+
+/// Post a commit; on 409 (the conversation moved on) drop it, sync, make it again, retry. The pending commit is saved
+/// (with an outbox entry) before the post.
 fn post_commit(cx: &Cx, st: &mut State, gid: &[u8], mut o: Outgoing, remake: Remake) -> R<()> {
+    let key = format!("commit:{}", gid_text(gid));
+    let path = format!("/chat/conversations/{}/commits", gid_text(gid));
     for _ in 0..5 {
         let body = json!({"epoch": o.epoch, "body": b64(&o.commit), "added_devices": o.added, "removed_devices": o.removed, "welcomes": welcomes(&o)});
+        outbox_put(st, &key, &json!({"kind": "commit", "path": path, "body": body, "conversation": gid_text(gid)}))?;
+        st.save()?;
+        test_kill_point("commit");
         let id = st.device_id()?;
-        match cx.api.call("POST", &format!("/chat/conversations/{}/commits", gid_text(gid)), Some(&id), Some(&body))? {
+        match cx.api.call("POST", &path, Some(&id), Some(&body))? {
             Answer::Ok(v) => {
                 st.dev_mut()?.commit_accepted(gid).map_err(s)?;
+                outbox_done(st, &key)?;
                 st.save()?;
                 cx.out.emit(
                     json!({"type": "committed", "conversation": gid_text(gid), "epoch": v["epoch"], "added": o.added, "removed": o.removed}),
@@ -616,11 +747,14 @@ fn post_commit(cx: &Cx, st: &mut State, gid: &[u8], mut o: Outgoing, remake: Rem
             }
             Answer::Refused(409, v) if v.get("epoch").is_some() => {
                 st.dev_mut()?.commit_refused(gid).map_err(s)?;
+                outbox_done(st, &key)?;
+                st.save()?;
                 sync_now(cx, st, true)?;
                 o = remake(st)?;
             }
             Answer::Refused(c, v) => {
                 st.dev_mut()?.commit_refused(gid).map_err(s)?;
+                outbox_done(st, &key)?;
                 st.save()?;
                 return Err(Fail(REFUSED, format!("refused ({c}): {}", v["error"].as_str().unwrap_or("?"))));
             }
@@ -629,54 +763,72 @@ fn post_commit(cx: &Cx, st: &mut State, gid: &[u8], mut o: Outgoing, remake: Rem
     Err("the conversation kept moving on: gave up after 5 tries".into())
 }
 
-/// Encrypt an envelope and post it (`chat-send`), syncing on a 409; the text kept in this device's store.
+/// The record this device keeps of a message it sends (the text in the store only).
+fn sent_record(g: &str, address: &str, env: &Envelope) -> Value {
+    let mut rec = json!({"conversation": g, "id": env.id.to_string(), "from": address, "mine": true, "ts": env.ts});
+    let kind = match &env.body {
+        Body::Text { text } => {
+            rec["text"] = json!(text);
+            "text"
+        }
+        Body::Reply { to, text } => {
+            rec["text"] = json!(text);
+            rec["reply_to"] = json!(to.to_string());
+            "text"
+        }
+        Body::GroupMeta { name } => {
+            rec["name"] = json!(name);
+            "named"
+        }
+        other => other.kind(),
+    };
+    rec["kind"] = json!(kind);
+    rec
+}
+
+/// Keep a sent message's record (and a new name) once the relay took it; answers its number.
+fn keep_sent(st: &mut State, g: &str, rec: Value) -> R<u64> {
+    if rec["kind"] == "named" {
+        let mut c = st.conv(g)?;
+        c["name"] = rec["name"].clone();
+        st.put_conv(g, &c)?;
+    }
+    let n = st.record(g, rec, false)?;
+    st.save()?;
+    Ok(n)
+}
+
+/// Encrypt an envelope and post it (`chat-send`), syncing on a 409; the text kept in this device's store. The moved
+/// ratchet is saved (with an outbox entry holding the exact post) before the post.
 fn send_envelope(cx: &Cx, st: &mut State, gid: &[u8], make: &dyn Fn(&State) -> R<Envelope>) -> R<Value> {
     let client_id = URL_SAFE_NO_PAD.encode(st.dev()?.random::<12>().map_err(s)?);
     let g = gid_text(gid);
+    let path = format!("/chat/conversations/{g}/messages");
+    let key = format!("message:{client_id}");
     for _ in 0..3 {
         let env = make(st)?;
         let (ct, epoch) = st.dev_mut()?.encrypt(gid, &env).map_err(s)?;
+        let body = json!({"epoch": epoch, "body": b64(&ct), "client_id": client_id});
+        let rec = sent_record(&g, &st.address, &env);
+        outbox_put(st, &key, &json!({"kind": "message", "path": path, "body": body, "conversation": g, "record": rec}))?;
+        st.save()?;
+        test_kill_point("message");
         let id = st.device_id()?;
-        match cx.api.call(
-            "POST",
-            &format!("/chat/conversations/{g}/messages"),
-            Some(&id),
-            Some(&json!({"epoch": epoch, "body": b64(&ct), "client_id": client_id})),
-        )? {
+        match cx.api.call("POST", &path, Some(&id), Some(&body))? {
             Answer::Ok(v) => {
-                st.save()?;
-                let mut rec = json!({"conversation": g, "id": env.id.to_string(), "from": st.address, "mine": true, "ts": env.ts});
-                let kind = match &env.body {
-                    Body::Text { text } => {
-                        rec["text"] = json!(text);
-                        "text"
-                    }
-                    Body::Reply { to, text } => {
-                        rec["text"] = json!(text);
-                        rec["reply_to"] = json!(to.to_string());
-                        "text"
-                    }
-                    Body::GroupMeta { name } => {
-                        let mut c = st.conv(&g)?;
-                        c["name"] = json!(name);
-                        st.put_conv(&g, &c)?;
-                        rec["name"] = json!(name);
-                        "named"
-                    }
-                    other => other.kind(),
-                }
-                .to_string();
-                rec["kind"] = json!(kind);
-                let n = st.record(&g, rec, false)?;
-                st.save()?;
+                outbox_done(st, &key)?;
+                let n = keep_sent(st, &g, rec)?;
                 let out = json!({"type": "sent", "conversation": g, "n": n, "id": env.id.to_string(), "seq": v["seq"], "bytes": ct.len()});
                 cx.out.emit(out.clone(), Some(format!("sent to {} ({} bytes encrypted)", label(st, &g), ct.len())));
                 return Ok(out);
             }
             Answer::Refused(409, _) => {
+                outbox_done(st, &key)?;
+                st.save()?;
                 sync_now(cx, st, false)?;
             }
             Answer::Refused(c, v) => {
+                outbox_done(st, &key)?;
                 st.save()?;
                 return Err(Fail(REFUSED, format!("refused ({c}): {}", v["error"].as_str().unwrap_or("?"))));
             }
@@ -800,9 +952,14 @@ fn create(cx: &Cx, st: &mut State, addrs: &[String], name: Option<String>) -> R<
     let entries: Vec<DirectoryEntry> = claim(cx, st, &all)?.into_iter().filter(|e| e.device_id != me).collect();
     let o = st.dev_mut()?.create(&entries).map_err(|e| refused_words(e, &changed))?;
     let body = json!({"group_id": gid_text(&o.group_id), "epoch": o.epoch, "devices": o.added, "welcomes": welcomes(&o)});
-    cx.api.ok("POST", "/chat/conversations", Some(&me), Some(&body))?;
     let g = gid_text(&o.group_id);
+    let key = format!("create:{g}");
     st.record(&g, json!({"kind": "notice", "what": "created", "with": addrs, "ts": now_ms()}), false)?;
+    outbox_put(st, &key, &json!({"kind": "create", "path": "/chat/conversations", "body": body, "conversation": g}))?;
+    st.save()?;
+    test_kill_point("create");
+    cx.api.ok("POST", "/chat/conversations", Some(&me), Some(&body))?;
+    outbox_done(st, &key)?;
     st.save()?;
     cx.out.emit(
         json!({"type": "conversation", "conversation": g, "with": addrs, "devices": o.added.len()}),
@@ -1324,14 +1481,66 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let st = unlocked(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = resolve(st, &pos(0, "remove-stale CONVERSATION")?)?;
+            // judged by this device's copy of each account's list, which a relay can keep old: fetched again first, in
+            // this run (the core refuses a copy older than two minutes: fable-1 F5)
+            let mut accounts: Vec<String> = st.dev()?.stale_members(&gid).map_err(s)?.into_iter().map(|m| m.address).collect();
+            accounts.sort();
+            accounts.dedup();
+            fetch_identities(cx, st, &accounts, false)?;
+            for a in &accounts {
+                if let Some(k) = st.dev()?.trust().get(a) {
+                    let v = k.list.version;
+                    cx.out.emit(
+                        json!({"type": "list-checked", "address": a, "version": v}),
+                        Some(format!("{a}'s signed device list fetched again: version {v}")),
+                    );
+                }
+            }
             let g2 = gid.clone();
-            let make = move |st: &mut State| -> R<Option<Outgoing>> { Ok(st.dev_mut()?.remove_stale(&g2).map_err(s)?) };
+            let make = move |st: &mut State| -> R<Option<Outgoing>> { Ok(st.dev_mut()?.remove_stale(&g2, now_ms()).map_err(s)?) };
             match make(st)? {
                 None => cx.out.emit(
                     json!({"type": "stale-none", "conversation": gid_text(&gid)}),
                     Some(format!("[{}] no old devices to remove", label(st, &gid_text(&gid)))),
                 ),
                 Some(o) => post_commit(cx, st, &gid, o, &|st| make(st)?.ok_or_else(|| "no old devices to remove any more".into()))?,
+            }
+        }
+
+        "replace" => {
+            let st = unlocked(cx, slot)?;
+            let word = pos(0, "replace CONVERSATION [--confirm|--decline]")?;
+            let pending = st.dev()?.pending_replacements();
+            let gid = match pending.iter().find(|g| gid_text(g) == word || (word.len() >= 4 && gid_text(g).starts_with(&word))) {
+                Some(g) => g.clone(),
+                None => resolve(st, &word)?,
+            };
+            let Some(p) = st.dev()?.pending_replacement(&gid) else {
+                return Err(Fail(USAGE, format!("[{}] no replacement waits for this conversation", gid_text(&gid))));
+            };
+            let g = gid_text(&gid);
+            if a.has("confirm") {
+                let e = st.dev_mut()?.confirm_replace(&gid).map_err(s)?;
+                st.save()?;
+                take_event(cx, st, &e)?;
+                st.save()?;
+            } else if a.has("decline") {
+                st.dev_mut()?.decline_replace(&gid).map_err(s)?;
+                st.save()?;
+                cx.out.emit(json!({"type": "replace-declined", "conversation": g}), Some(format!("[{}] kept this device's own copy", label(st, &g))));
+            } else {
+                let inviter = p.inviter.as_ref().map(|i| i.to_string()).unwrap_or_default();
+                let with = accounts_of(&p.members);
+                cx.out.emit(
+                    json!({"type": "replace-pending", "conversation": g, "from": inviter, "epoch": p.epoch, "previous_epoch": p.previous_epoch, "with": with}),
+                    Some(format!(
+                        "[{}] {inviter} offers another copy (epoch {} after this device's {}), with {}: --confirm or --decline",
+                        label(st, &g),
+                        p.epoch,
+                        p.previous_epoch,
+                        with.join(", ")
+                    )),
+                );
             }
         }
 
@@ -1700,6 +1909,7 @@ commands:
   new ADDRESS... [--name N] | send C|ADDRESS [--reply ID] | react C MSG_ID EMOJI | name C
   read C [--since N] [--limit N] [--follow] [--offline] | sync | wait [--timeout N]
   members C | add C ADDRESS... | remove C ADDRESS... | remove-stale C | leave C
+  replace C [--confirm|--decline]   another copy of a conversation offered by a Welcome: switch to it or keep yours
   verify ADDRESS [--mark] [--accept-new-identity] | identity
   devices | approve DEVICE_ID KEY [--label L] | revoke DEVICE_ID
   serve                     JSON lines on standard input/output (hearth-cli's interactive and watch)

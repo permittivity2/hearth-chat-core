@@ -5,7 +5,8 @@
 # Checks: setup with each passcode kind, a message request accepted, text both ways from standard input, read and the
 # unread counts, a second device approved, a group of three, a leave, the safety numbers equal, the app lock (a wrong
 # passcode, the daily window resumed without the passcode, `lock`, the restart rule with another boot id), serve's JSON
-# lines, the files' modes, and the canary on the clients but in none of their files.
+# lines, the files' modes, and the canary on the clients but in none of their files. With a test-hooks build also: a
+# send and an add killed between the save and the post, recovered by the next run (0.1.2).
 set -u
 BIN=${1:-target/release/hearth-chat}
 HOOKS=${2:-}
@@ -111,6 +112,26 @@ has '"type":"ready"' && jhas '.id==1 and .type=="done"' && jhas '.id==2 and .typ
 jhas '.id==4 and .type=="error" and .reason=="locked"' && ok "serve: a command after lock is refused as locked" || bad "serve lock: $(cat "$W/o")"
 t ann unlock; t ann read "$G" --since 3; has "from serve $CANARY" && ok "ann reads what serve sent" || bad "serve's message: $(cat "$W/o")"
 
+# a crash between the save and the post (0.1.2, fable-1 F6): the moved state and the exact post are saved first, the
+# next run posts the SAME bytes (a message with the same client_id) before anything else, and nothing is lost
+if [ -n "$HOOKS" ]; then
+  hch() { local n=$1; shift; "$HOOKS" --json --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account "$(cat "$W/$n.addr")" --data-dir "$W/$n" --token-fd 3 --passcode-file "$W/$n.pass" --kdf-min "$@" 3<"$W/$n.token"; }
+  echo "killed before the post $CANARY" | HEARTH_CHAT_TEST_KILL_BEFORE_POST=message hch ann send "$G" >"$W/o" 2>&1; c=$?
+  [ $c = 137 ] && ok "a send killed between the save and the post (SIGKILL)" || bad "kill hook: $c $(cat "$W/o")"
+  t bob read "$G"; has "killed before the post" && bad "the relay had it before the re-post" || ok "nothing reached the relay"
+  t ann sync; jhas '.type=="sent" and .recovered==true' && ok "the next run posts the saved message again" || bad "recovery: $(cat "$W/o")"
+  t ann sync; jhas '.recovered==true' && bad "posted twice" || ok "once only"
+  echo "after the recovery" | hc ann send "$G" >/dev/null
+  t bob read "$G"; [ "$(grep -c 'killed before the post' "$W/o")" = 1 ] && has "after the recovery" && ok "bob reads both, the recovered one once: no ratchet step reused" || bad "bob after recovery: $(cat "$W/o")"
+  HEARTH_CHAT_TEST_KILL_BEFORE_POST=commit hch ann add "$G" cat@example.com >"$W/o" 2>&1; c=$?
+  [ $c = 137 ] && ok "an add killed between the save and the post" || bad "commit kill: $c $(cat "$W/o")"
+  t ann sync; jhas '.type=="committed" and .recovered==true' && ok "the next run posts the saved commit" || bad "commit recovery: $(cat "$W/o")"
+  t cat sync; jhas ".conversation==\"$G\"" && ok "cat is added back" || bad "cat back: $(cat "$W/o")"
+  echo "cat is back" | hc ann send "$G" >/dev/null
+  hc cat accept "$G" >/dev/null 2>&1; t cat read "$G"; has "cat is back" && ok "and reads on: the epoch moved on both sides" || bad "cat read after recovery: $(cat "$W/o")"
+  t ann remove "$G" cat@example.com; has '"type":"committed"' || bad "remove cat again: $(cat "$W/o")"
+fi
+
 # the alpha notice: one line on standard error for send/new in a person's mode, none with --json or the env var
 NOTICE="Hearth Chat is alpha software. Use it at your own risk: messages can be lost, and it can change or break without notice."
 echo "x" | "$BIN" --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account ann@example.com --data-dir "$W/ann" --token-fd 3 --passcode-file "$W/ann.pass" send "$G" 3<"$W/ann.token" 2>"$W/e" >/dev/null
@@ -157,4 +178,6 @@ t eve new fay@example.com; c=$?
 if grep -rqa "$CANARY" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "the canary is in a file"; else ok "the canary is in none of the devices' files"; fi
 if grep -rqa "Lunch crew" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "a name in clear"; else ok "no conversation name in clear"; fi
 [ "$(stat -c %a "$W/bob/store")" = 600 ] && [ "$(stat -c %a "$W/bob/device.secret")" = 600 ] && [ "$(stat -c %a "$W/bob")" = 700 ] && ok "store/device.secret 0600, the directory 0700" || bad "modes"
+# the daily window's session secret lives in the kernel's user keyring: a hard lock takes it out again
+hc ann lock >/dev/null 2>&1
 exit $fail

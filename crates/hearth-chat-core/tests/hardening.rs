@@ -325,13 +325,13 @@ fn key_packages_live_six_months_by_default() {
     let kp = ann.verify_key_package(&entry(&bob)).unwrap();
     let lt = kp.life_time();
     let span = lt.not_after() - lt.not_before();
-    assert!(span >= DEFAULT_KEY_PACKAGE_LIFETIME_SECS && span <= DEFAULT_KEY_PACKAGE_LIFETIME_SECS + 3700, "{span}");
+    assert!((DEFAULT_KEY_PACKAGE_LIFETIME_SECS..=DEFAULT_KEY_PACKAGE_LIFETIME_SECS + 3700).contains(&span), "{span}");
     assert_eq!(DEFAULT_KEY_PACKAGE_LIFETIME_SECS, 182 * 86400);
     let short = bob.key_packages_with_lifetime(1, true, 30 * 86400).unwrap().remove(0);
     let kp = ann
         .verify_key_package(&DirectoryEntry { address: "bob@example.com".into(), device_id: bob.device_id().into(), key_package: short })
         .unwrap();
     let span = kp.life_time().not_after() - kp.life_time().not_before();
-    assert!(span >= 30 * 86400 && span <= 30 * 86400 + 3700, "{span}");
+    assert!((30 * 86400..=30 * 86400 + 3700).contains(&span), "{span}");
     assert!(kp.last_resort());
 }

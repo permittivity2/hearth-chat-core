@@ -978,13 +978,13 @@ impl Device {
             ProcessedMessageContent::ProposalMessage(_) => "a proposal",
             _ => "another message",
         };
-        let fits = match (&expected, &content) {
-            (Expected::Any, _) => true,
-            (Expected::App, ProcessedMessageContent::ApplicationMessage(_)) => true,
-            (Expected::Commit(..), ProcessedMessageContent::StagedCommitMessage(_)) => true,
-            (Expected::Proposal, ProcessedMessageContent::ProposalMessage(_)) => true,
-            _ => false,
-        };
+        let fits = matches!(
+            (&expected, &content),
+            (Expected::Any, _)
+                | (Expected::App, ProcessedMessageContent::ApplicationMessage(_))
+                | (Expected::Commit(..), ProcessedMessageContent::StagedCommitMessage(_))
+                | (Expected::Proposal, ProcessedMessageContent::ProposalMessage(_))
+        );
         if !fits {
             // refused, not merged (a staged commit dropped here changes nothing)
             return Err(CoreError::ServerLied(format!("the server filed {is} as {} item", expected.label())));

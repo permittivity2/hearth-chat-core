@@ -8,6 +8,10 @@
 //!     lock.stamp     written by `hearth-chat lock`: a running `serve` locks itself when it sees a newer one               0600
 //! ```
 //!
+//! The cached unlock of a daily / weekly window needs a session secret that is in none of these files: it lives in the
+//! kernel's user keyring (`keyring.rs`) and dies with the boot. `device.secret` is only as private as the home
+//! directory: a copy of the directory is stopped by the passcode alone, guessed offline -- use a passphrase here.
+//!
 //! **One writer at a time.** Every change runs under `flock(lock)`; a long-running process (`serve`, `read --follow`)
 //! holds it only while it works, and reads the store again first when another process wrote it since
 //! (`Store::reload`, the keys kept). A long poll only wakes it: it then fetches from its cursor under the lock, so two
@@ -22,6 +26,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use hearth_chat_core::Device;
+use crate::keyring::KernelKeyring;
 use hearth_chat_store::{Context, FileBackend, FileDeviceSecret, KdfParams, LockPolicy, Passcode, Store, StoreError};
 use serde_json::{json, Value};
 
@@ -42,8 +47,19 @@ pub fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into())
 }
 
+/// The time since boot (CLOCK_BOOTTIME: counts suspended time too, and nobody can set it): the store measures the delays
+/// between passcode attempts on it, so a wall clock moved forward does not end one.
+pub fn mono_ms() -> Option<u64> {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes the timespec we own
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return None;
+    }
+    Some(ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000)
+}
+
 pub fn context() -> Context {
-    Context { now_ms: now_ms(), boot_session_id: boot_id() }
+    Context { now_ms: now_ms(), boot_session_id: boot_id(), mono_ms: mono_ms() }
 }
 
 /// The profile's directory, made 0700 (each level hearth-chat makes).
@@ -179,8 +195,16 @@ impl State {
     /// A new store for a new device (first use: the passcode is set here).
     pub fn create(dir: &Path, passcode: &Passcode, kdf: KdfParams, policy: LockPolicy, device: Device, address: String) -> Res<Self> {
         let sec = secret(dir)?;
-        let store = Store::create(FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?, passcode, &sec, kdf, policy, &context())
-            .map_err(|e| e.to_string())?;
+        let store = Store::create_with(
+            FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?,
+            passcode,
+            &sec,
+            kdf,
+            policy,
+            &context(),
+            Box::new(KernelKeyring::new()),
+        )
+        .map_err(|e| e.to_string())?;
         let mut st = State {
             dir: dir.to_path_buf(),
             store,
@@ -201,7 +225,9 @@ impl State {
         if !Store::exists(&backend).map_err(|e| e.to_string())? {
             return Err("this terminal is no chat device yet: hearth-cli chat setup".into());
         }
-        let store = Store::open(backend).map_err(|e| e.to_string())?;
+        let mut store = Store::open(backend).map_err(|e| e.to_string())?;
+        // the cached unlock's session secret lives in the kernel's user keyring, never in a file
+        store.set_session_keys(Box::new(KernelKeyring::new()));
         Ok(State {
             dir: dir.to_path_buf(),
             store,
