@@ -62,8 +62,23 @@ const FAIL: i32 = 1;
 const USAGE: i32 = 2;
 const LOCKED: i32 = 3;
 const REFUSED: i32 = 4;
+/// chat was reset by the realm (or this client is too old for it): the caller wipes and sets up again
+const RESET: i32 = 5;
 
 struct Fail(i32, String);
+
+/// The exit code and machine-readable reason of an error line.
+fn classify(code: i32, e: &str) -> (i32, &'static str) {
+    if api::is_reset(e) {
+        (RESET, "chat_reset_required")
+    } else if e == api::UNAUTHORIZED {
+        (code, "unauthorized")
+    } else if code == LOCKED {
+        (code, "locked")
+    } else {
+        (code, "error")
+    }
+}
 impl From<String> for Fail {
     fn from(s: String) -> Self {
         Fail(FAIL, s)
@@ -253,6 +268,10 @@ fn fetch_identities(cx: &Cx, st: &mut State, addresses: &[String], accept_new: b
         let id = st.device_id()?;
         let v = match cx.api.call("GET", &format!("/chat/identity/{a}"), Some(&id), None)? {
             Answer::Ok(v) => v,
+            // the realm has no identity for the account this store thinks is set up: chat was reset
+            Answer::Refused(404, _) if *a == st.address => {
+                return Err(Fail(RESET, format!("{}: {}", api::RESET_REQUIRED, api::RESET_SENTENCE)))
+            }
             Answer::Refused(c, _) => {
                 cx.out.emit(
                     json!({"type": "no-identity", "address": a, "status": c}),
@@ -1083,6 +1102,14 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         st.refresh()?;
     }
 
+    // the epoch recorded with the store: none on a store of the alpha (made before the reset), which is a reset
+    if !matches!(cmd, "setup" | "words" | "wipe-local" | "status" | "lock") && state::exists(&cx.dir)? {
+        match state::read_epoch(&cx.dir) {
+            Some(e) => cx.api.set_recorded_epoch(Some(e)),
+            None => return Err(Fail(RESET, format!("{}: {}", api::RESET_REQUIRED, api::RESET_SENTENCE))),
+        }
+    }
+
     match cmd {
         "setup" => {
             if state::exists(&cx.dir)? {
@@ -1104,12 +1131,21 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                     .map_err(|e| Fail(USAGE, e))?
             };
             state::make_private_dir(&cx.dir)?;
-            let d = cx.api.ok("POST", "/chat/devices", None, Some(&json!({"label": label, "kind": "cli"})))?;
+            // the realm's reset epoch first (a GET needs no device), sent back as setup_epoch: a client that does not is
+            // refused 409 chat_reset_required
+            let epoch = api::epoch_of(&cx.api.ok("GET", "/chat/devices", None, None)?);
+            let mut reg = json!({"label": label, "kind": "cli"});
+            if epoch > 0 {
+                reg["setup_epoch"] = json!(epoch);
+            }
+            let d = cx.api.ok("POST", "/chat/devices", None, Some(&reg))?;
             let id = d["device_id"].as_str().ok_or("no device_id")?.to_string();
             let device = Device::new(&cx.address, &id).map_err(s)?;
             let kps: Vec<String> = device.key_packages(n, false).map_err(s)?.iter().map(|k| b64(k)).collect();
             let lr = b64(&device.key_packages(1, true).map_err(s)?[0]);
             let mut st = State::create(&cx.dir, &pass, cx.kdf, LockPolicy { window, wipe_after }, device, cx.address.clone())?;
+            state::write_epoch(&cx.dir, epoch)?;
+            cx.api.set_recorded_epoch(Some(epoch));
             if a.has("join") {
                 let me = vec![st.address.clone()];
                 fetch_identities(cx, &mut st, &me, false)?;
@@ -1198,7 +1234,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let path = state::store_path(&cx.dir);
             let mut b = hearth_chat_store::FileBackend::open(&path).map_err(|e| Fail(USAGE, e.to_string()))?;
             hearth_chat_store::wipe_local_chat_store(&mut b).map_err(|e| Fail(USAGE, e.to_string()))?;
-            for p in [path, cx.dir.join("device.secret")] {
+            for p in [path, cx.dir.join("device.secret"), cx.dir.join(state::EPOCH_FILE)] {
                 match std::fs::remove_file(&p) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1925,13 +1961,7 @@ fn serve(cx: &mut Cx, slot: &mut Option<State>) -> i32 {
         match res {
             Ok(code) => cx.out.emit(json!({"type": "done", "code": code}), None),
             Err(Fail(code, e)) => {
-                let reason = if e == api::UNAUTHORIZED {
-                    "unauthorized"
-                } else if code == LOCKED {
-                    "locked"
-                } else {
-                    "error"
-                };
+                let (code, reason) = classify(code, &e);
                 cx.out.emit(json!({"type": "error", "error": e, "code": code, "reason": reason}), None);
             }
         }
@@ -2001,11 +2031,11 @@ fn main() {
     let code = match main2(argv) {
         Ok(c) => c,
         Err(Fail(c, e)) => {
+            let (c, reason) = classify(c, &e);
             if json_mode {
-                println!(
-                    "{}",
-                    json!({"type": "error", "error": e, "code": c, "reason": if e == api::UNAUTHORIZED { "unauthorized" } else if c == LOCKED { "locked" } else { "error" }})
-                );
+                println!("{}", json!({"type": "error", "error": e, "code": c, "reason": reason}));
+            } else if reason == "chat_reset_required" {
+                eprintln!("hearth-chat: {e} (reason: chat_reset_required)");
             } else {
                 eprintln!("hearth-chat: {e}");
             }

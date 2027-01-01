@@ -143,7 +143,7 @@ Another directory for the device's state.
 \fB\-\-ca\fR \fIFILE\fR
 Trust this CA as well (a realm with its own CA).
 .SH EXIT STATUS
-0 done; 1 failed; 2 usage; 3 locked, or a wrong passcode; 4 refused (by the other side's settings, or a trust check).
+0 done; 1 failed; 2 usage; 3 locked, or a wrong passcode; 4 refused (by the other side's settings, or a trust check); 5 chat was reset by the realm (reason \fBchat_reset_required\fR: run \fBwipe\-local\fR, then \fBsetup\fR).
 .SH ENVIRONMENT
 .TP
 .B HEARTH_CHAT_NO_ALPHA_NOTICE=1

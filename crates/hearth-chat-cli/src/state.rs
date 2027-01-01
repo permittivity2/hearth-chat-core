@@ -178,6 +178,18 @@ pub fn store_path(dir: &Path) -> PathBuf {
     dir.join("store")
 }
 
+/// The file beside the store that records the realm's reset epoch at setup (plain text, readable while locked).
+pub const EPOCH_FILE: &str = "reset_epoch";
+
+pub fn write_epoch(dir: &Path, epoch: u64) -> Res<()> {
+    write_private(&dir.join(EPOCH_FILE), format!("{epoch}\n").as_bytes())
+}
+
+/// The recorded epoch; None when there is none (a store of the alpha).
+pub fn read_epoch(dir: &Path) -> Option<u64> {
+    std::fs::read_to_string(dir.join(EPOCH_FILE)).ok()?.trim().parse().ok()
+}
+
 pub fn exists(dir: &Path) -> Res<bool> {
     let b = FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?;
     Store::exists(&b).map_err(|e| e.to_string())

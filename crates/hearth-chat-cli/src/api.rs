@@ -19,7 +19,27 @@ pub enum Answer {
 /// "unauthorized"` so hearth-cli refreshes the token and asks again.
 pub const UNAUTHORIZED: &str = "unauthorized: the API refused the token";
 
+/// The marker of an error that says the realm reset chat (or this client is out of date for it): a 409 with
+/// `"code": "chat_reset_required"`, a `reset_epoch` greater than the one recorded with the store, or the realm having no
+/// identity for an account this store thinks is set up. `main` turns it into exit code 5 and `"reason":
+/// "chat_reset_required"`; the caller (hearth-cli) runs `hearth-chat wipe-local`. hearth-chat never wipes by itself.
+pub const RESET_REQUIRED: &str = "chat_reset_required";
+/// The sentence of the copy deck (9.5).
+pub const RESET_SENTENCE: &str = "Chat has been reset. Set it up again.";
+
+/// An error line that carries [`RESET_REQUIRED`].
+pub fn is_reset(e: &str) -> bool {
+    e.starts_with(RESET_REQUIRED)
+}
+
+/// The reset epoch an answer carries (absent on a realm without the reset migration: 0).
+pub fn epoch_of(v: &Value) -> u64 {
+    v.get("reset_epoch").and_then(|e| e.as_u64()).unwrap_or(0)
+}
+
 pub struct Api {
+    /// The epoch recorded beside the local store: a greater one in any answer means the realm was reset.
+    recorded: std::cell::Cell<Option<u64>>,
     base: String,
     token: zeroize::Zeroizing<String>,
     agent: ureq::Agent,
@@ -53,7 +73,31 @@ impl Api {
                 Ok(vec![std::net::SocketAddr::new(ip, port)])
             });
         }
-        Ok(Api { base: base.trim_end_matches('/').to_string(), token: zeroize::Zeroizing::new(String::new()), agent: b.build() })
+        Ok(Api {
+            recorded: std::cell::Cell::new(None),
+            base: base.trim_end_matches('/').to_string(),
+            token: zeroize::Zeroizing::new(String::new()),
+            agent: b.build(),
+        })
+    }
+
+    /// The epoch recorded with the store this run works on (`None`: setting up, nothing to compare).
+    pub fn set_recorded_epoch(&self, e: Option<u64>) {
+        self.recorded.set(e);
+    }
+
+    /// The reset rules, applied to every answer.
+    fn check(&self, status: u16, v: &Value) -> Res<()> {
+        if status == 409 && v.get("code").and_then(|c| c.as_str()) == Some(RESET_REQUIRED) {
+            let what = v.get("error").and_then(|e| e.as_str()).unwrap_or(RESET_SENTENCE);
+            return Err(format!("{RESET_REQUIRED}: {what}"));
+        }
+        if let Some(r) = self.recorded.get() {
+            if epoch_of(v) > r {
+                return Err(format!("{RESET_REQUIRED}: {RESET_SENTENCE}"));
+            }
+        }
+        Ok(())
     }
 
     pub fn set_token(&mut self, t: &str) {
@@ -84,9 +128,17 @@ impl Api {
             Ok((code, serde_json::from_str(&text).unwrap_or(Value::Null)))
         };
         match res {
-            Ok(r) => parse(r).map(|(_, v)| Answer::Ok(v)),
+            Ok(r) => {
+                let (c, v) = parse(r)?;
+                self.check(c, &v)?;
+                Ok(Answer::Ok(v))
+            }
             Err(ureq::Error::Status(401, _)) => Err(UNAUTHORIZED.into()),
-            Err(ureq::Error::Status(_, r)) => parse(r).map(|(c, v)| Answer::Refused(c, v)),
+            Err(ureq::Error::Status(_, r)) => {
+                let (c, v) = parse(r)?;
+                self.check(c, &v)?;
+                Ok(Answer::Refused(c, v))
+            }
             // the URL has no secret in it (the token is a header); the transport's words only
             Err(e) => Err(format!("{method} {path}: {}", transport_words(&e))),
         }
