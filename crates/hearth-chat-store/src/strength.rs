@@ -447,6 +447,7 @@ fn lg(x: f64) -> f64 {
 }
 
 /// The smallest guesses (in bits) over every way of cutting `s` into parts, and the parts of that way.
+#[allow(clippy::needless_range_loop)]
 fn estimate(s: &[char], personal: &HashMap<String, u32>, depth: u8) -> (f64, Vec<Part>) {
     let n = s.len();
     if n == 0 {
@@ -901,7 +902,10 @@ fn dominant(best: &[Part]) -> Reason {
 /// The words of a passphrase: the parts between spaces and punctuation that hold a letter, or, when they are run
 /// together, the words the best cut found.
 fn words(text: &str, best: &[Part]) -> usize {
-    let split = text.split(|c: char| c.is_whitespace() || "-_.,;:/+".contains(c)).filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3).count();
+    let split = text
+        .split(|c: char| c.is_whitespace() || "-_.,;:/+".contains(c))
+        .filter(|w| w.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+        .count();
     let found = best.iter().filter(|p| p.pat == Pat::Word && p.j - p.i >= 2).count();
     split.max(found)
 }
@@ -977,7 +981,6 @@ mod tests {
             ("passwordpassword", Reason::Repeats),
             ("p@ssw0rd123", Reason::TooCommon),
             ("iloveyou2026", Reason::TooCommon),
-                        
             ("abcdefghij", Reason::Sequence),
             ("aaaaaaaaaaaa", Reason::Repeats),
             ("12/24/1987", Reason::Date),

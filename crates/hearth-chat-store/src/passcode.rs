@@ -1,15 +1,34 @@
-//! The Hearth passcode (format v1 revision M1, "The store on the device"; the project's requirements of 2026-12-30).
+//! The Hearth passcode (format v1 revision M1, "The store on the device"; the project's requirements of 2026-12-30;
+//! 0.2.0: the one-passcode design's release 1, STRICT is the default).
 //!
-//! Three kinds, all just strings to the store once made canonical:
-//! - a **PIN**: digits only, at least [`Rules::min_pin_digits`] (6);
-//! - a **passphrase**: any text, at least [`Rules::min_passphrase_chars`] (12) characters; the platform passes it in
-//!   Unicode NFC (the same keyboard on the same device gives the same bytes);
-//! - the **animal grid**: 7 to 10 picks, in order, no repeats, from the 24 animals of [`ANIMALS`]
-//!   ([`from_animals`]); the grid itself (shuffled every time, icons, spoken names) is the app's.
+//! Four kinds, all just strings to the store once made canonical:
+//! - **words** (the default; [`crate::words`]): four random words Hearth generates ([`crate::words::generate_words`]),
+//!   or any typed passcode of 4 or more words of the same list; **51.7 bits for four**, 12.9 more for each further
+//!   word. Guessable only by trying all 7,772^4 = 3.6e15 combinations, each costing one Argon2id run;
+//! - the **animal grid**: exactly 10 picks in the strict rule (42.7 bits), 7 to 10 in the weaker modes, in order, no
+//!   repeats, from the 24 animals of [`ANIMALS`] ([`from_animals`]); the grid itself (shuffled every time, icons,
+//!   spoken names) is the app's;
+//! - a **passphrase** of your own: in the strict rule it must pass [`crate::strength::passphrase`] at the **high**
+//!   level (2^40 guesses or more by the dictionary-aware estimate, and four or more uncommon words); the platform
+//!   passes it in Unicode NFC;
+//! - a **PIN**: digits only. **Not accepted by the strict rule at all.** Only the weaker modes ([`Rules::apps`],
+//!   [`Rules::web`]) build one, and no client offers them by default.
 //!
-//! The canonical bytes carry the kind (`hc-pin-v1:`, `hc-pass-v1:`, `hc-animals-v1:`), so a PIN and a passphrase of
-//! the same characters are different passcodes. [`estimate_bits`] is a strength estimate for the app to show; the
-//! minimums of [`Rules`] are what the store enforces.
+//! **What each rule guarantees (bits of the space an attacker must search, every guess one Argon2id run of
+//! 256 MiB, 3 passes; `p` = how the person chose):**
+//!
+//! | rule | accepts | guaranteed at least |
+//! |---|---|---|
+//! | [`Rules::strict`] (the default) | 4+ words of the list | 51.7 bits (4 words), +12.9 per word |
+//! | | 10 animals | 42.7 bits |
+//! | | a passphrase rated High by [`crate::strength`] | 40 bits of estimated guesses (an estimate, not a proof) |
+//! | | PIN, fewer than 4 words, fewer than 10 animals, anything else | refused |
+//! | [`Rules::apps`] (weaker, opt-in later) | the above and 7-9 animals (30.7-38.8 bits), a 12-character passphrase, a 6-digit PIN (19.9 bits at most) | as low as 6 bits for a repeated-digit PIN |
+//! | [`Rules::web`] (weaker) | as `apps`, 9 animals at least (38.8 bits) | |
+//!
+//! The canonical bytes carry the kind (`hc-words-v1:`, `hc-pin-v1:`, `hc-pass-v1:`, `hc-animals-v1:`), so a PIN and
+//! a passphrase of the same characters are different passcodes. [`estimate_bits`] is a strength estimate for the app
+//! to show; the minimums of [`Rules`] are what the store enforces.
 
 use zeroize::Zeroizing;
 
@@ -62,6 +81,8 @@ pub enum PasscodeKind {
     Pin,
     Passphrase,
     Animals,
+    /// Words of the list ([`crate::words`]): the strict default.
+    Words,
 }
 
 impl PasscodeKind {
@@ -70,6 +91,7 @@ impl PasscodeKind {
             PasscodeKind::Pin => "pin",
             PasscodeKind::Passphrase => "passphrase",
             PasscodeKind::Animals => "animals",
+            PasscodeKind::Words => "words",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -77,35 +99,66 @@ impl PasscodeKind {
             "pin" => Some(PasscodeKind::Pin),
             "passphrase" => Some(PasscodeKind::Passphrase),
             "animals" => Some(PasscodeKind::Animals),
+            "words" => Some(PasscodeKind::Words),
             _ => None,
         }
     }
 }
 
-/// The minimums the store enforces when a passcode is set. [`Rules::apps`] for the phone apps and hearth-cli,
-/// [`Rules::web`] for the browser (weaker device binding: more animals asked).
+/// The minimums the store enforces when a passcode is set. **[`Rules::strict`] is the default** ([`Rules::default`]):
+/// every client uses it. [`Rules::apps`] and [`Rules::web`] are the weaker modes kept for the opt-in convenience mode
+/// of a later release and for the core's own older tests; no client offers them by default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rules {
+    /// Whether a PIN is a passcode at all (strict: no).
+    pub allow_pin: bool,
     pub min_pin_digits: usize,
+    /// A passphrase of your own: its least characters (weaker modes)...
     pub min_passphrase_chars: usize,
+    /// ...and whether it must in addition be rated High by [`crate::strength::passphrase`] (strict: yes).
+    pub passphrase_high: bool,
     pub min_animals: usize,
     pub max_animals: usize,
+    /// The fewest words of a passcode of words ([`crate::words::MIN_WORDS`]).
+    pub min_words: usize,
 }
 
 impl Rules {
-    pub const fn apps() -> Self {
-        Rules { min_pin_digits: 6, min_passphrase_chars: 12, min_animals: 7, max_animals: 10 }
+    /// The default: words (4 or more, 51.7 bits for four), 10 animals, or a High passphrase. No PIN.
+    pub const fn strict() -> Self {
+        Rules {
+            allow_pin: false,
+            min_pin_digits: 6,
+            min_passphrase_chars: 12,
+            passphrase_high: true,
+            min_animals: 10,
+            max_animals: 10,
+            min_words: crate::words::MIN_WORDS,
+        }
     }
-    /// The browser: its device secret is a non-extractable WebCrypto key, weaker than a phone's hardware, so the
-    /// animal grid asks for at least 9 picks there (the project's rule: a higher minimum on the web).
+    /// The weaker mode of the phone apps and hearth-cli (the alpha's rule): PIN of 6, passphrase of 12 characters,
+    /// 7 to 10 animals. **Not offered by default.**
+    pub const fn apps() -> Self {
+        Rules {
+            allow_pin: true,
+            min_pin_digits: 6,
+            min_passphrase_chars: 12,
+            passphrase_high: false,
+            min_animals: 7,
+            max_animals: 10,
+            min_words: crate::words::MIN_WORDS,
+        }
+    }
+    /// The weaker mode of the browser: its device secret is a non-extractable WebCrypto key, weaker than a phone's
+    /// hardware, so the animal grid asks for at least 9 picks there. **Not offered by default.**
     pub const fn web() -> Self {
-        Rules { min_pin_digits: 6, min_passphrase_chars: 12, min_animals: 9, max_animals: 10 }
+        Rules { min_animals: 9, ..Rules::apps() }
     }
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        Rules::apps()
+        Rules::strict()
     }
 }
 
@@ -137,6 +190,9 @@ impl Passcode {
 
     /// A PIN: digits only, at least `rules.min_pin_digits`.
     pub fn pin(digits: &str, rules: &Rules) -> Result<Self, StoreError> {
+        if !rules.allow_pin {
+            return Err(StoreError::Passcode("a PIN is not a Hearth passcode: use your four words".into()));
+        }
         if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
             return Err(StoreError::Passcode("a PIN is digits only".into()));
         }
@@ -153,15 +209,56 @@ impl Passcode {
         if text.chars().count() < rules.min_passphrase_chars {
             return Err(StoreError::Passcode(format!("a passphrase has at least {} characters", rules.min_passphrase_chars)));
         }
+        let mut bits = estimate_bits(PasscodeKind::Passphrase, text);
+        if rules.passphrase_high {
+            let s = crate::strength::passphrase(text, &[]);
+            if s.verdict != crate::strength::Verdict::High {
+                return Err(StoreError::Passcode(s.reason.sentence().to_string()));
+            }
+            bits = bits.min(s.bits);
+        }
         let mut c = Zeroizing::new(b"hc-pass-v1:".to_vec());
         c.extend_from_slice(text.as_bytes());
-        Ok(Passcode { kind: PasscodeKind::Passphrase, bits: estimate_bits(PasscodeKind::Passphrase, text), canonical: c })
+        Ok(Passcode { kind: PasscodeKind::Passphrase, bits, canonical: c })
+    }
+
+    /// A passcode of words: what [`crate::words::normalize_words`] accepts (4 or more words of the list; any case,
+    /// separators or a scanned payload). The canonical bytes are `hc-words-v1:` and the words separated by single
+    /// spaces.
+    pub fn words(text: &str, rules: &Rules) -> Result<Self, StoreError> {
+        let canon = Zeroizing::new(crate::words::normalize_words(text)?);
+        let n = canon.split(' ').count();
+        if n < rules.min_words {
+            return Err(crate::words::WordsProblem::TooFew { have: n }.into());
+        }
+        let mut c = Zeroizing::new(b"hc-words-v1:".to_vec());
+        c.extend_from_slice(canon.as_bytes());
+        Ok(Passcode { kind: PasscodeKind::Words, bits: crate::words::words_bits(n), canonical: c })
+    }
+
+    /// What a person typed into the one passcode field: words of the list if it is that, else a passphrase of their
+    /// own (which the strict rule lets through only when rated High). Never a PIN. The same function for every
+    /// client's text field.
+    pub fn from_typed(text: &str, rules: &Rules) -> Result<Self, StoreError> {
+        let problem = match crate::words::check_words_shape(text) {
+            Ok(_) => return Passcode::words(text, rules),
+            Err(p) => p,
+        };
+        match Passcode::passphrase(text, rules) {
+            Ok(p) => Ok(p),
+            // mostly words of the list, so the person meant the words: say what is wrong with them
+            Err(e) => Err(if crate::words::mostly_words(text) { problem.into() } else { e }),
+        }
     }
 
     /// The animal grid (see [`from_animals`]) with explicit rules (the browser's minimum is higher).
     pub fn animals(picks: &[AnimalId], rules: &Rules) -> Result<Self, StoreError> {
         if picks.len() < rules.min_animals || picks.len() > rules.max_animals {
-            return Err(StoreError::Passcode(format!("pick {} to {} animals", rules.min_animals, rules.max_animals)));
+            return Err(StoreError::Passcode(if rules.min_animals == rules.max_animals {
+                format!("pick {} animals", rules.min_animals)
+            } else {
+                format!("pick {} to {} animals", rules.min_animals, rules.max_animals)
+            }));
         }
         let mut names = Vec::with_capacity(picks.len());
         for (i, p) in picks.iter().enumerate() {
@@ -183,6 +280,7 @@ impl Passcode {
         match kind {
             PasscodeKind::Pin => Passcode::pin(text.trim(), rules),
             PasscodeKind::Passphrase => Passcode::passphrase(text, rules),
+            PasscodeKind::Words => Passcode::words(text, rules),
             PasscodeKind::Animals => {
                 let picks = text
                     .split(|c: char| c == ',' || c.is_whitespace())
@@ -195,9 +293,9 @@ impl Passcode {
     }
 }
 
-/// The canonical encoder for the animal grid: 7 to 10 picks in order, no repeats (the apps' rules).
+/// The canonical encoder for the animal grid under the strict rule: exactly 10 picks in order, no repeats.
 pub fn from_animals(picks: &[AnimalId]) -> Result<Passcode, StoreError> {
-    Passcode::animals(picks, &Rules::apps())
+    Passcode::animals(picks, &Rules::strict())
 }
 
 fn log2_perm(n: usize, k: usize) -> f64 {
@@ -222,6 +320,7 @@ pub fn estimate_bits(kind: PasscodeKind, text: &str) -> f64 {
             let n = text.split(|c: char| c == ',' || c.is_whitespace()).filter(|s| !s.is_empty()).count();
             animal_bits(n)
         }
+        PasscodeKind::Words => crate::words::words_bits(text.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).count()),
         PasscodeKind::Pin => pin_bits(text),
         PasscodeKind::Passphrase => passphrase_bits(text),
     }
@@ -296,6 +395,11 @@ fn passphrase_bits(s: &str) -> f64 {
 mod tests {
     use super::*;
 
+    /// The animal grid under the weaker apps' rule (7 to 10 picks).
+    fn weak_animals(picks: &[AnimalId]) -> Result<Passcode, StoreError> {
+        Passcode::animals(picks, &Rules::apps())
+    }
+
     fn ids(v: &[u8]) -> Vec<AnimalId> {
         v.iter().map(|i| AnimalId(*i)).collect()
     }
@@ -314,24 +418,24 @@ mod tests {
 
     #[test]
     fn animals_canonical_and_rules() {
-        let p = from_animals(&ids(&[0, 1, 10, 19, 20, 21, 23])).unwrap();
+        let p = weak_animals(&ids(&[0, 1, 10, 19, 20, 21, 23])).unwrap();
         assert_eq!(p.bytes(), b"hc-animals-v1:dog,cat,water-buffalo,black-bear,camel-spider,octopus,frog");
         assert_eq!(p.kind(), PasscodeKind::Animals);
         assert!((p.bits() - 30.70).abs() < 0.01, "{}", p.bits());
-        assert!((from_animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap().bits() - 42.69).abs() < 0.01);
+        assert!((weak_animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap().bits() - 42.69).abs() < 0.01);
         // 1,744,364,160 and 7,117,005,772,800 possibilities (the requirement's numbers)
         assert_eq!((18..=24u64).product::<u64>(), 1_744_364_160);
         assert_eq!((15..=24u64).product::<u64>(), 7_117_005_772_800);
-        assert!(from_animals(&ids(&[0, 1, 2, 3, 4, 5])).is_err(), "6 is too few");
-        assert!(from_animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).is_err(), "11 is too many");
-        assert!(from_animals(&ids(&[0, 1, 2, 3, 4, 5, 0])).is_err(), "no repeats");
-        assert!(from_animals(&ids(&[0, 1, 2, 3, 4, 5, 24])).is_err(), "24 is out of the list");
+        assert!(weak_animals(&ids(&[0, 1, 2, 3, 4, 5])).is_err(), "6 is too few");
+        assert!(weak_animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10])).is_err(), "11 is too many");
+        assert!(weak_animals(&ids(&[0, 1, 2, 3, 4, 5, 0])).is_err(), "no repeats");
+        assert!(weak_animals(&ids(&[0, 1, 2, 3, 4, 5, 24])).is_err(), "24 is out of the list");
         assert!(Passcode::animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7]), &Rules::web()).is_err(), "the web asks for 9");
         assert!(Passcode::animals(&ids(&[0, 1, 2, 3, 4, 5, 6, 7, 8]), &Rules::web()).is_ok());
         // the order matters
         assert_ne!(
-            from_animals(&ids(&[1, 0, 2, 3, 4, 5, 6])).unwrap().bytes(),
-            from_animals(&ids(&[0, 1, 2, 3, 4, 5, 6])).unwrap().bytes()
+            weak_animals(&ids(&[1, 0, 2, 3, 4, 5, 6])).unwrap().bytes(),
+            weak_animals(&ids(&[0, 1, 2, 3, 4, 5, 6])).unwrap().bytes()
         );
         let parsed =
             Passcode::parse(PasscodeKind::Animals, "dog cat water-buffalo,black-bear camel-spider octopus frog", &Rules::apps()).unwrap();

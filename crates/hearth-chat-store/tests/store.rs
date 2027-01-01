@@ -282,7 +282,11 @@ fn change_the_passcode_and_its_kind() {
     let device = SecretBytes::new([5; 32]);
     let mut s = Store::create(MemoryBackend::new(), &pin("402917"), &device, KDF, LockPolicy::default(), &ctx(0, "b")).unwrap();
     s.put("m", b"k", b"kept").unwrap();
-    let animals = from_animals(&[AnimalId(0), AnimalId(10), AnimalId(19), AnimalId(20), AnimalId(21), AnimalId(22), AnimalId(23)]).unwrap();
+    let animals = Passcode::animals(
+        &[AnimalId(0), AnimalId(10), AnimalId(19), AnimalId(20), AnimalId(21), AnimalId(22), AnimalId(23)],
+        &Rules::apps(),
+    )
+    .unwrap();
     assert!(s.change_passcode(&pin("111111"), &animals, &device, KDF, &ctx(1, "b")).is_err(), "the old one is checked");
     s.change_passcode(&pin("402917"), &animals, &device, KDF, &ctx(2, "b")).unwrap();
     s.lock();

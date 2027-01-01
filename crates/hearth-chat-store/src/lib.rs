@@ -6,8 +6,10 @@
 //! keeps) is encrypted with XChaCha20-Poly1305 under a random 256-bit **data key**, under a name blinded by
 //! HMAC-SHA-256, so the bytes on the device say neither what nor whose. The data key is kept only **wrapped**, by a key
 //! made from two things together:
-//! 1. the person's **passcode** ([`passcode`]: a PIN, a passphrase or the animal grid), stretched by **Argon2id**
-//!    ([`KdfParams`]: 64 MiB, 3 passes by default; at least 19 MiB and 2 passes), and
+//! 1. the person's **passcode** ([`passcode`]: four generated words ([`words`]), 10 animals or a strong passphrase; a
+//!    PIN only in the weaker modes), stretched by **Argon2id** ([`KdfParams`]: **256 MiB, 3 passes, 1 lane** for every
+//!    NEW store, 0.2.0; a store made by 0.1.x keeps the 64 MiB it recorded; at least 19 MiB and 2 passes are accepted),
+//!    and
 //! 2. a **device-bound secret** the platform holds ([`DeviceSecret`]): the Keychain / Secure Enclave on iOS, the
 //!    Android Keystore, a non-extractable WebCrypto key in the browser, a 0600 file for hearth-cli. The store never
 //!    sees that secret: it asks the platform for a keyed function of a challenge ([`DeviceSecret::mix`]).
@@ -63,6 +65,7 @@ pub mod backend;
 pub mod passcode;
 pub mod search;
 pub mod strength;
+pub mod words;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -377,9 +380,11 @@ impl Default for LockPolicy {
     }
 }
 
-/// Argon2id's costs. The defaults (64 MiB, 3 passes, 1 lane) take about a quarter of a second on a phone of 2024;
-/// the minimums (19 MiB, 2 passes: OWASP's floor for Argon2id) are enforced on every store made and every store
-/// opened; the maximum (256 MiB) keeps a hostile header from making a phone allocate a gigabyte.
+/// Argon2id's costs. The defaults for a NEW store (0.2.0: 256 MiB, 3 passes, 1 lane) take 0.37 s on a desktop and
+/// 0.42 s on a 2025 flagship phone (measured 2026-12-31: Galaxy Z Fold7), one run per unlock; 0.1.x made stores with
+/// 64 MiB and they keep working at the parameters they recorded. The minimums (19 MiB, 2 passes: OWASP's floor for
+/// Argon2id) are enforced on every store made and every store opened; the maximum (256 MiB) keeps a hostile header
+/// from making a phone allocate a gigabyte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
     pub m_kib: u32,
@@ -388,7 +393,9 @@ pub struct KdfParams {
 }
 
 impl KdfParams {
-    pub const DEFAULT: KdfParams = KdfParams { m_kib: 65536, t: 3, p: 1 };
+    pub const DEFAULT: KdfParams = KdfParams { m_kib: 262144, t: 3, p: 1 };
+    /// What the alpha (0.1.x) stores were made with. Still opens; no new store uses it.
+    pub const ALPHA: KdfParams = KdfParams { m_kib: 65536, t: 3, p: 1 };
     pub const MIN: KdfParams = KdfParams { m_kib: 19456, t: 2, p: 1 };
     /// 256 MiB: the most memory a header may ask for (0.1.1 accepted 1 GiB).
     pub const MAX_M_KIB: u32 = 1 << 18;
@@ -423,6 +430,16 @@ pub fn retry_delay_ms(failed: u32) -> u64 {
         9 => 3600 * S,
         _ => 3 * 3600 * S,
     }
+}
+
+/// Erase a local chat store **without opening it**: every record and the header, whatever format, parameters or state
+/// the store is in (an alpha store of 0.1.x, a corrupt one, a locked one, one whose passcode nobody has). What a client
+/// calls when the server says chat was reset ("Chat has been reset. Set it up again."): no upgrade, no migration, the
+/// device starts again from nothing. Afterwards [`Store::open`] answers [`StoreError::Missing`]. The client also
+/// deletes its device-secret entry and forgets the account's chat setup.
+pub fn wipe_local_chat_store<B: Backend>(backend: &mut B) -> Result<()> {
+    backend.clear()?;
+    backend.flush()
 }
 
 // ---- crypto helpers ----------------------------------------------------------------------------------------------------
@@ -1049,6 +1066,12 @@ impl<B: Backend> Store<B> {
     /// The store's generation.
     pub fn generation(&self) -> Result<u64> {
         Ok(self.header()?.generation)
+    }
+
+    /// The Argon2id costs this store recorded when it was made (a 0.2.0 store: [`KdfParams::DEFAULT`]; a 0.1.x store:
+    /// [`KdfParams::ALPHA`]).
+    pub fn kdf_params(&self) -> Result<KdfParams> {
+        Ok(self.header()?.kdf)
     }
 
     pub fn status(&self, ctx: &Context) -> Result<Status> {

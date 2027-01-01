@@ -66,3 +66,18 @@ Other notices
 
   OpenMLS (MIT): https://github.com/openmls/openmls
   JNA (Apache-2.0 OR LGPL-2.1), a separate runtime dependency of the Android .aar (net.java.dev.jna:jna), not bundled.
+
+Word lists (data, embedded in hearth-chat-store)
+------------------------------------------------
+
+  EFF Large Wordlist for Passphrases (7,776 words) by the Electronic Frontier Foundation, 2016, licensed under
+      Creative Commons Attribution 3.0 United States (CC BY 3.0 US): https://creativecommons.org/licenses/by/3.0/us/
+      Source: https://www.eff.org/files/2016/07/18/eff_large_wordlist.txt
+      (https://www.eff.org/deeplinks/2016/07/new-wordlists-random-passphrases)
+      Changes: the dice numbers are removed and the four entries that contain a hyphen (drop-down, felt-tip, t-shirt,
+      yo-yo) are left out, leaving 7,772 words, so that a hyphen can separate words. Used to generate the four random
+      words of a Hearth chat passcode (crates/hearth-chat-store/src/wordlist/eff-large.txt).
+
+  Ranked subsets of zxcvbn 3.1.2's frequency lists (MIT, Dropbox and the zxcvbn-rs authors): the common passwords,
+      English words, names and TV/film words of crates/hearth-chat-store/src/lists/, made by tools/passcode-lists.sh.
+      Used only to refuse weak passphrases of the person's own.
