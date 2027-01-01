@@ -204,7 +204,7 @@ fn log2_perm(n: usize, k: usize) -> f64 {
     (0..k).map(|i| ((n - i) as f64).log2()).sum()
 }
 
-fn animal_bits(k: usize) -> f64 {
+pub(crate) fn animal_bits(k: usize) -> f64 {
     log2_perm(ANIMALS.len(), k.min(ANIMALS.len()))
 }
 

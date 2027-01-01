@@ -62,6 +62,7 @@
 pub mod backend;
 pub mod passcode;
 pub mod search;
+pub mod strength;
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
