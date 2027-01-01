@@ -33,7 +33,7 @@ async function device(address, passcode) {
   // 0.1.2: the device key's answer to the counter challenge keys the lock counters' MAC (once per page load)
   const counterKey = await mix(w.counter_challenge());
   store.set_counter_key(counterKey, now(), BOOT);
-  const ch = store.begin_create('animals', passcode, 'every-open', 0);
+  const ch = store.begin_create('words', passcode, 'every-open', 0);
   store.finish_create(await mix(ch), now(), BOOT);
   const { device_id } = api(address, null, 'POST', '/chat/devices', { label: 'node', kind: 'web' });
   const client = new w.ChatClient(address, device_id);
@@ -69,8 +69,8 @@ function sync(d) {
 
 const t0 = Date.now();
 check(w.self_test() === 'ok', `the module's self test (core ${w.core_version()})`);
-const ann = await device('ann@example.com', 'dog cat gerbil hamster monkey elephant giraffe penguin badger');
-const bob = await device('bob@example.com', 'lion snake butterfly ant grasshopper scorpion raccoon marmot turkey');
+const ann = await device('ann@example.com', 'abacus zoning hurry mango');
+const bob = await device('bob@example.com', 'abdomen zoom hurry mango');
 
 // ann starts a conversation with bob
 trust(ann, ['bob@example.com', 'ann@example.com']);
@@ -106,9 +106,9 @@ check(store2.is_locked(), 'reloaded: the store is locked');
 store2.set_counter_key(bob.counterKey, now(), BOOT);
 check(JSON.parse(store2.status(now(), BOOT)).counters_verified === true, 'the lock counters are checked against their MAC (0.1.2)');
 let threw = false;
-try { const ch = store2.begin_unlock('animals', 'dog cat gerbil hamster monkey elephant giraffe penguin badger', now(), BOOT); store2.finish_unlock(await bob.mix(ch), now(), BOOT); } catch { threw = true; }
+try { const ch = store2.begin_unlock('words', 'abacus zoning hurry mango', now(), BOOT); store2.finish_unlock(await bob.mix(ch), now(), BOOT); } catch { threw = true; }
 check(threw, 'a wrong passcode does not open it');
-const ch = store2.begin_unlock('animals', bob.passcode, now(), BOOT);
+const ch = store2.begin_unlock('words', bob.passcode, now(), BOOT);
 store2.finish_unlock(await bob.mix(ch), now(), BOOT);
 const bob2 = { ...bob, client: store2.load_client(), store: store2 };
 check(bob2.client.device_id() === bob.device_id, 'the device came back from the encrypted store');
@@ -121,7 +121,7 @@ check(store2.is_locked(), 'locked again');
 
 // verified: kept in the client's own state (no side store)
 bob2.client.set_verified('ann@example.com', true);
-store2.finish_unlock(await bob.mix(store2.begin_unlock('animals', bob.passcode, now(), BOOT)), now(), BOOT);
+store2.finish_unlock(await bob.mix(store2.begin_unlock('words', bob.passcode, now(), BOOT)), now(), BOOT);
 store2.save_client(bob2.client);
 check(store2.load_client().is_verified('ann@example.com') && JSON.parse(bob2.client.trust_info('ann@example.com')).verified === true,
   'the verified mark is kept in the client state');
@@ -151,15 +151,15 @@ sync(bob2); sync(ann);
 check(bob2.read.includes('welcome back') && ann.read.includes('glad to be back'), 'messages flow both ways after the re-add');
 
 // the passcode changed in place (three calls around the two device-key signatures), the window, lock_hard
-const c1 = store2.begin_change_passcode('animals', bob.passcode, 'pin', '40291733', now(), BOOT);
+const c1 = store2.begin_change_passcode('words', bob.passcode, 'words', 'acorn zoom hurry mango', now(), BOOT);
 const c2 = store2.continue_change_passcode(await bob.mix(c1), now(), BOOT);
 store2.finish_change_passcode(await bob.mix(c2));
 store2.set_policy('daily', 0);
 store2.lock();
 let refused = false;
-try { store2.finish_unlock(await bob.mix(store2.begin_unlock('animals', bob.passcode, now(), BOOT)), now(), BOOT); } catch { refused = true; }
+try { store2.finish_unlock(await bob.mix(store2.begin_unlock('words', bob.passcode, now(), BOOT)), now(), BOOT); } catch { refused = true; }
 check(refused, 'the old passcode no longer opens the store');
-store2.finish_unlock(await bob.mix(store2.begin_unlock('pin', '40291733', now(), BOOT)), now(), BOOT);
+store2.finish_unlock(await bob.mix(store2.begin_unlock('words', 'acorn zoom hurry mango', now(), BOOT)), now(), BOOT);
 store2.cache_unlock(await bob.mix(store2.session_challenge(now(), BOOT)), now(), BOOT);
 check(store2.load_client().device_id() === bob.device_id, 'the new passcode opens it, the data kept');
 store2.lock();
@@ -190,7 +190,7 @@ check(JSON.parse(store2.status(now(), BOOT)).resumable === false, 'lock_hard: a 
 const oldAnn = api(ann.address, null, 'POST', '/chat/devices', { label: 'old', kind: 'web' }).device_id;
 const oldClient = new w.ChatClient(ann.address, oldAnn);
 api(ann.address, oldAnn, 'POST', '/chat/keypackages', JSON.parse(oldClient.key_packages_body(1)));
-const dan = await device('dan@example.com', 'owl frog octopus turkey marmot raccoon scorpion grasshopper ant');
+const dan = await device('dan@example.com', 'acid zoom hurry mango');
 trust(dan, ['ann@example.com']);
 const claim3 = api(dan.address, dan.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['ann@example.com'] });
 const c3 = JSON.parse(dan.client.create_conversation(JSON.stringify(claim3)));

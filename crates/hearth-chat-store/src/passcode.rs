@@ -149,6 +149,19 @@ impl Rules {
             min_words: crate::words::MIN_WORDS,
         }
     }
+    /// What **opening** an existing store needs: the passcode is only turned into its canonical bytes, whatever rule
+    /// made it (a store of the alpha, a PIN, 7 animals). Never for making a passcode.
+    pub const fn open_existing() -> Self {
+        Rules {
+            allow_pin: true,
+            min_pin_digits: 1,
+            min_passphrase_chars: 1,
+            passphrase_high: false,
+            min_animals: 1,
+            max_animals: 24,
+            min_words: 1,
+        }
+    }
     /// The weaker mode of the browser: its device secret is a non-extractable WebCrypto key, weaker than a phone's
     /// hardware, so the animal grid asks for at least 9 picks there. **Not offered by default.**
     pub const fn web() -> Self {

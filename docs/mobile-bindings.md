@@ -21,7 +21,7 @@ own HTTP stack, sign-in and token refresh; the core never opens a connection (`d
 ## The API
 
 Free functions: `coreVersion()`, `selfTest()` ("ok"), `alphaNotice()` / `alphaLink()` (the banner's words, verbatim,
-the same constant as the web client's), `passcodeRules()`, `animalNames()` (the 24, fixed order), `checkPasscode(p)`
+the same constant as the web client's), `passcodeRules()` (the strict rule: no PIN, 4 words, 256 MiB), `generatePasscodeWords()` (**the one function that makes a passcode's words; a client never invents its own**), `normalizePasscodeWords(text)`, `checkPasscodeWordsShape(text)`, `isPasscodeWord(w)`, `passcodeWordlist()`, `recoverySheet(words, address, date)` (title, words, wordsLine, qrPayload = `hearth-words:v1:` + words joined by hyphens, warning, madeOn: draw and print it, never store it), `parseRecoveryQr(payload)`, `wipeLocalChatStore(path)` (erase an old store without opening it when the server says chat was reset), `animalNames()` (the 24, fixed order), `checkPasscode(p)`
 (bits, or `Passcode` error), `passcodeStrength(p)` (bits, never fails), `retryDelayMs(failed)`,
 `softwareDeviceSecret(bytes)` (tests only).
 
@@ -114,13 +114,13 @@ api.post("/chat/conversations/$gid/messages", m.bodyJson)   // 409: sync, then s
 import HearthChat
 
 let store = try ChatStore.open(path: storeURL.path, secret: EnclaveSecret(service: "hearth-chat"), boot: AppleBootId())
-if try !store.exists() { try store.create(passcode: .passphrase(text: phrase), window: .daily, wipeAfter: 0) }
+if try !store.exists() { try store.create(passcode: .words(text: words), window: .daily, wipeAfter: 0) // words from generatePasscodeWords() }
 var client = try ChatClient(address: address, deviceId: deviceId)
 try await api.put("/chat/identity", client.createIdentity(kind: "phone", label: "iPhone"))
 try store.saveClient(client: client)
 
 do { try store.resume() } catch ChatError.RestartNeedsPasscode { showLock() }
-do { try store.unlock(passcode: .pin(digits: digits)) } catch ChatError.WrongPasscode(let failed, let retryInMs, _) { ... }
+do { try store.unlock(passcode: .words(text: typedWords)) } catch ChatError.WrongPasscode(let failed, let retryInMs, _) { ... }
 
 let r = try client.ingest(pageJson: page)
 for e in r.events { if case let .message(groupId, _, sender, id, ts, kind, text, to, emoji, name) = e { ... } }
@@ -153,7 +153,7 @@ withholding the list that approved it): fetch, then remove, from a button that s
 ## Threading
 
 Every object is thread-safe (a mutex inside) and **every call blocks**. Call from a background thread: Kotlin
-`withContext(Dispatchers.Default)` (unlock, create, change passcode: Argon2id, about a quarter of a second on a 2024
+`withContext(Dispatchers.Default)` (unlock, create, change passcode: Argon2id, about 0.4 s at the 0.2.0 default of 256 MiB on a 2025
 phone) or `Dispatchers.IO`; Swift a detached task or an actor of the app's own. Calls on one object are serialised by
 its lock; two objects (store and client) may be used from two threads. UniFFI's async mode was not used: every call is
 CPU-bound or short, the store's lock already serialises, and a blocking API keeps the binding free of an async runtime
@@ -243,7 +243,7 @@ What the apps should do:
   secret. Without it the window lasts as long as the app's process (the safe default).
 - **`RollbackFloor`** (optional): `floor()` / `setFloor(generation)` kept in the Keychain / a Keystore-encrypted
   preference; a store file older than the floor (a restored backup) is refused as tampered with (`Storage`).
-- Prefer a **passphrase** or the animal grid to a 6-digit PIN where the person accepts it.
+- Offer the four generated words (the default); 10 animals or a strong passphrase only by choice; never a PIN (the strict rule refuses it).
 
 ## The BootIdProvider contract
 

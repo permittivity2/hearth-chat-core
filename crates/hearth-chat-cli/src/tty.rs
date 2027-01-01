@@ -1,9 +1,10 @@
 //! The passcode, from the person at the terminal (`/dev/tty`, echo off) or from a descriptor or a 0600 file the caller
 //! names -- never from the command line, never into a log.
 //!
-//! The terminal's three kinds: a PIN (6 digits or more), a passphrase (12 characters or more), and the **animal grid**:
-//! the 24 animals listed with a numbering shuffled every time it is shown, 7 to 10 picks in order, no repeats, typed as
-//! their numbers (unechoed). Someone who sees the numbers typed learns nothing without that screen's numbering.
+//! A NEW passcode (0.2.0, the strict rule): **four words Hearth generates** (the core's `generate_passcode_words`, the
+//! same function the apps and the browser call), shown once and typed back once; or, by choice, exactly 10 animals of
+//! the **animal grid** (the 24 animals listed with a numbering shuffled every time, typed as their numbers, unechoed),
+//! or a strong passphrase of your own. No PIN. An existing store of an older kind still unlocks with its own kind.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,22 +12,25 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
 use hearth_chat_store::{Passcode, PasscodeKind, Rules, ANIMALS};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub type Res<T> = Result<T, String>;
 
 // ---- a passcode handed in by a program ----------------------------------------------------------------------------------
 
-/// One line `pin:DIGITS`, `passphrase:TEXT` or `animals:NAME,NAME,...`.
-pub fn parse_line(line: &str) -> Res<Passcode> {
+/// One line `words:WORD WORD WORD WORD` (any case, spaces or hyphens), `animals:NAME,NAME,...` or `passphrase:TEXT`
+/// (and `pin:DIGITS` for a store of the alpha). `rules`: [`Rules::strict`] to make a passcode,
+/// [`Rules::open_existing`] to open a store.
+pub fn parse_line(line: &str, rules: &Rules) -> Res<Passcode> {
     let line = line.trim_end_matches(['\n', '\r']);
-    let (kind, value) = line.split_once(':').ok_or("the passcode is one line: pin:DIGITS, passphrase:TEXT or animals:NAME,NAME,...")?;
-    let kind = PasscodeKind::parse(kind).ok_or("the passcode's kind is pin, passphrase or animals")?;
-    Passcode::parse(kind, value, &Rules::apps()).map_err(|e| e.to_string())
+    let (kind, value) =
+        line.split_once(':').ok_or("the passcode is one line: words:FOUR WORDS, animals:NAME,NAME,... or passphrase:TEXT")?;
+    let kind = PasscodeKind::parse(kind).ok_or("the passcode's kind is words, animals or passphrase")?;
+    Passcode::parse(kind, value, rules).map_err(|e| e.to_string())
 }
 
 /// Read the first line of descriptor `fd` (closed afterwards).
-pub fn from_fd(fd: i32) -> Res<Passcode> {
+pub fn from_fd(fd: i32, rules: &Rules) -> Res<Passcode> {
     if fd < 0 {
         return Err("--passcode-fd: not a descriptor".into());
     }
@@ -34,15 +38,15 @@ pub fn from_fd(fd: i32) -> Res<Passcode> {
     let f = unsafe { File::from_raw_fd(fd) };
     let mut line = Zeroizing::new(String::new());
     BufReader::new(f).read_line(&mut line).map_err(|e| format!("--passcode-fd {fd}: {e}"))?;
-    parse_line(&line)
+    parse_line(&line, rules)
 }
 
 /// Read the first line of a file that only its owner may read (0600 or stricter, refused otherwise).
-pub fn from_file(path: &Path) -> Res<Passcode> {
+pub fn from_file(path: &Path, rules: &Rules) -> Res<Passcode> {
     private_file(path)?;
     let mut text = Zeroizing::new(String::new());
     File::open(path).and_then(|mut f| f.read_to_string(&mut text)).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse_line(text.lines().next().unwrap_or(""))
+    parse_line(text.lines().next().unwrap_or(""), rules)
 }
 
 /// A secret file must be the caller's own and readable by nobody else.
@@ -143,20 +147,25 @@ impl Tty {
         Ok(s.trim().to_string())
     }
 
-    /// The passcode of the kind the store was made with.
+    /// The passcode of the kind the store was made with (opening it: no rule but the canonical form).
     pub fn passcode(&mut self, kind: PasscodeKind) -> Res<Passcode> {
+        let rules = Rules::open_existing();
         match kind {
+            PasscodeKind::Words => {
+                let p = self.secret("Your four words (not shown): ")?;
+                Passcode::parse(PasscodeKind::Words, &p, &rules).map_err(|e| e.to_string())
+            }
             PasscodeKind::Pin => {
                 let p = self.secret("Chat PIN: ")?;
-                Passcode::parse(PasscodeKind::Pin, p.trim(), &Rules::apps()).map_err(|e| e.to_string())
+                Passcode::parse(PasscodeKind::Pin, p.trim(), &rules).map_err(|e| e.to_string())
             }
             PasscodeKind::Passphrase => {
                 let p = self.secret("Chat passphrase: ")?;
-                Passcode::parse(PasscodeKind::Passphrase, &p, &Rules::apps()).map_err(|e| e.to_string())
+                Passcode::parse(PasscodeKind::Passphrase, &p, &rules).map_err(|e| e.to_string())
             }
             PasscodeKind::Animals => {
                 let picks = self.animals("Your animals, in order")?;
-                Passcode::parse(PasscodeKind::Animals, &picks, &Rules::apps()).map_err(|e| e.to_string())
+                Passcode::parse(PasscodeKind::Animals, &picks, &rules).map_err(|e| e.to_string())
             }
         }
     }
@@ -165,9 +174,8 @@ impl Tty {
     /// Answers the names, comma-separated (the store's canonical text).
     pub fn animals(&mut self, title: &str) -> Res<Zeroizing<String>> {
         let order = shuffled(ANIMALS.len())?;
-        let mut grid = format!(
-            "{title}: type the NUMBERS of 7 to 10 animals, in your order, separated by spaces.\nThe numbering is new every time.\n\n"
-        );
+        let mut grid =
+            format!("{title}: type the NUMBERS of 10 animals, in your order, separated by spaces.\nThe numbering is new every time.\n\n");
         let rows = order.len().div_ceil(4);
         for r in 0..rows {
             for c in 0..4 {
@@ -198,32 +206,59 @@ impl Tty {
         Ok(Zeroizing::new(names.join(",")))
     }
 
-    /// A new passcode: the kind chosen, typed twice, the store's rules applied.
+    /// A new passcode, the strict rule: four words Hearth generates, shown once, typed back once. `animals` and
+    /// `passphrase` are there by name for the person who wants them; the words are the default (Enter).
     pub fn new_passcode(&mut self) -> Res<Passcode> {
+        let rules = Rules::strict();
         self.say(
-            "Choose the chat passcode for this device. It encrypts the messages kept here (with a secret only this\n\
-             device has). If you forget it, the messages on this device are lost: there is no recovery key yet.\n\
-               1  PIN (6 digits or more)\n\
-               2  passphrase (12 characters or more)\n\
-               3  animals (7 to 10 of 24, in order)\n",
+            "Your chat key.\n\
+             It encrypts the messages kept on this device (with a secret only this device has), and it is the only key\n\
+             to your chats: Hearth cannot reset it, and nobody can read your chats without it.\n\
+             Press Enter for four words Hearth makes for you (recommended), or type `animals` (10 animals from a grid)\n\
+             or `passphrase` (your own, a strong one).\n",
         );
-        let kind = match self.line("Kind [1]: ")?.as_str() {
-            "" | "1" | "pin" => PasscodeKind::Pin,
-            "2" | "passphrase" => PasscodeKind::Passphrase,
-            "3" | "animals" => PasscodeKind::Animals,
-            _ => return Err("choose 1, 2 or 3".into()),
+        let kind = match self.line("Kind [words]: ")?.as_str() {
+            "" | "words" => PasscodeKind::Words,
+            "passphrase" => PasscodeKind::Passphrase,
+            "animals" => PasscodeKind::Animals,
+            _ => return Err("choose words, animals or passphrase".into()),
         };
+        if kind == PasscodeKind::Words {
+            let mut words = hearth_chat_store::words::generate_passcode_words().map_err(|e| e.to_string())?;
+            let shown = Zeroizing::new(words.join("  "));
+            self.say(&format!(
+                "\nThese four words are the only key to your chats. Hearth cannot reset them.\n\n    {}\n\n\
+                 Write them down or save them in your password manager. Hearth keeps them nowhere.\n",
+                *shown
+            ));
+            self.line("Press Enter when you have saved them. ")?;
+            // the words scroll away before they are typed back
+            self.say(&"\n".repeat(40));
+            for _ in 0..3 {
+                let again = self.secret("Type them once, to make sure you have them (not shown): ")?;
+                match hearth_chat_store::words::normalize_words(&again) {
+                    Ok(c) if c == words.join(" ") => {
+                        let p = Passcode::words(&c, &rules).map_err(|e| e.to_string())?;
+                        self.say(&format!("Chat is ready ({:.0} bits of guessing).\n", p.bits()));
+                        words.iter_mut().for_each(|w| w.zeroize());
+                        return Ok(p);
+                    }
+                    Ok(_) => self.say("Those are not the same words. Look again.\n"),
+                    Err(e) => self.say(&format!("{e}\n")),
+                }
+            }
+            return Err("no passcode set".into());
+        }
         for _ in 0..3 {
             let (a, b) = match kind {
-                PasscodeKind::Pin => (self.secret("New PIN: ")?, self.secret("The same PIN again: ")?),
                 PasscodeKind::Passphrase => (self.secret("New passphrase: ")?, self.secret("The same passphrase again: ")?),
-                PasscodeKind::Animals => (self.animals("Pick your animals")?, self.animals("The same animals again (new numbers)")?),
+                _ => (self.animals("Pick your animals")?, self.animals("The same animals again (new numbers)")?),
             };
             if a.trim() != b.trim() {
                 self.say("They differ. Once more.\n");
                 continue;
             }
-            match Passcode::parse(kind, a.trim(), &Rules::apps()) {
+            match Passcode::parse(kind, a.trim(), &rules) {
                 Ok(p) => {
                     self.say(&format!("Passcode set ({:.0} bits of guessing).\n", p.bits()));
                     return Ok(p);
@@ -262,10 +297,17 @@ mod tests {
 
     #[test]
     fn lines_of_each_kind() {
-        assert_eq!(parse_line("pin:402917\n").unwrap().kind(), PasscodeKind::Pin);
-        assert_eq!(parse_line("passphrase:correct horse battery").unwrap().kind(), PasscodeKind::Passphrase);
-        assert_eq!(parse_line("animals:dog,cat,owl,frog,lion,ant,turkey").unwrap().kind(), PasscodeKind::Animals);
-        assert!(parse_line("pin:12").is_err(), "too short");
-        assert!(parse_line("402917").is_err(), "no kind");
+        let (strict, open) = (Rules::strict(), Rules::open_existing());
+        assert_eq!(parse_line("words:Abacus-zoning hurry mango\n", &strict).unwrap().kind(), PasscodeKind::Words);
+        assert_eq!(parse_line("passphrase:correct horse battery staple", &strict).unwrap().kind(), PasscodeKind::Passphrase);
+        assert_eq!(
+            parse_line("animals:dog,cat,owl,frog,lion,ant,turkey,marmot,camel-spider,octopus", &strict).unwrap().kind(),
+            PasscodeKind::Animals
+        );
+        assert!(parse_line("pin:402917\n", &strict).is_err(), "no PIN to make a passcode");
+        assert!(parse_line("words:abacus zoning hurry", &strict).is_err(), "three words");
+        assert!(parse_line("animals:dog,cat,owl,frog,lion,ant,turkey", &strict).is_err(), "7 animals");
+        assert_eq!(parse_line("pin:402917\n", &open).unwrap().kind(), PasscodeKind::Pin, "an alpha store still opens by its PIN");
+        assert!(parse_line("402917", &strict).is_err(), "no kind");
     }
 }

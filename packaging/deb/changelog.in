@@ -1,6 +1,13 @@
 hearth-chat (@VERSION@) unstable; urgency=medium
 
   * The terminal client of Hearth Chat, from hearth-chat-core's release build.
+  * 0.2.0 (one passcode, release 1: the words): the chat passcode is four
+    random words Hearth generates (EFF large list, 51.7 bits), shown once at
+    setup and typed back once; no PIN, 10 animals or a strong passphrase by
+    choice; new stores use Argon2id 256 MiB, 3 passes (0.1.x stores keep
+    their recorded 64 MiB); `words` prints four new words and the recovery
+    sheet's QR text, `wipe-local` erases the chats on this terminal for a
+    reset. Alpha stores are not upgraded: set chat up again.
   * 0.1.2 (after an external review, fable-1): every post that moves the
     MLS state is saved with an outbox entry BEFORE it is posted, and a run
     killed in between posts the same bytes again; the daily/weekly unlock's

@@ -312,6 +312,14 @@ mod tests {
     }
 
     #[test]
+    fn the_list_never_changes() {
+        use sha2::{Digest, Sha256};
+        let h = Sha256::digest(LIST.as_bytes());
+        let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "18586c092f641ecd1a471dd6ab35618ab69f0aa7483486424f7caf0996d06259", "the word list is a key: never edit it");
+    }
+
+    #[test]
     fn rejection_sampling_has_no_bias() {
         // every index has exactly eight 16-bit numbers that map to it; the tail is refused
         let mut count = vec![0u32; WORDLIST_LEN];

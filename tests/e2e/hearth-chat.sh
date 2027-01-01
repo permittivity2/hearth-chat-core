@@ -34,12 +34,12 @@ has() { grep -qE -- "$1" "$W/o"; }
 # jhas JQ-FILTER: some JSON line of the last output matches (key order does not matter)
 jhas() { grep '^{' "$W/o" | jq -e -s "map(select($1)) | length > 0" >/dev/null 2>&1; }
 
-mk ann ann@example.com 'pin:402917'
+mk ann ann@example.com 'words:abacus zoning hurry mango'
 mk bob bob@example.com 'passphrase:correct horse battery staple'
-mk bob2 bob@example.com 'animals:dog,cat,gerbil,hamster,monkey,elephant,giraffe'
-mk cat cat@example.com 'pin:731406'
+mk bob2 bob@example.com 'animals:dog,cat,gerbil,hamster,monkey,elephant,giraffe,penguin,badger,lion'
+mk cat cat@example.com 'words:abdomen zoom hurry mango'
 
-t ann setup --label laptop --window every-open; has '"type":"device"' && ok "ann's terminal is set up (PIN)" || bad "ann setup: $(cat "$W/o")"
+t ann setup --label laptop --window every-open; has '"type":"device"' && ok "ann's terminal is set up (four words)" || bad "ann setup: $(cat "$W/o")"
 hc bob setup --label phone >/dev/null; hc cat setup >/dev/null
 t cat status; jhas '.window=="every-open"' && ok "the unlock window defaults to every open" || bad "default window: $(cat "$W/o")"
 "$BIN" --version | grep -q '^hearth-chat ' && ok "--version" || bad "--version"
@@ -79,7 +79,7 @@ B=$(hc bob verify ann@example.com --mark | sed -n 's/.*"number":"\([0-9]*\)".*/\
 [ -n "$A" ] && [ "$A" = "$B" ] && ok "the safety number is the same on both sides" || bad "safety: '$A' vs '$B'"
 
 # the app lock
-printf 'pin:000000\n' >"$W/wrong.pass"; chmod 600 "$W/wrong.pass"
+printf 'words:abacus abdomen zoom hurry\n' >"$W/wrong.pass"; chmod 600 "$W/wrong.pass"
 "$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" --passcode-file "$W/wrong.pass" unlock >"$W/o" 2>&1; c=$?
 [ $c = 3 ] && has 'wrong passcode' && ok "a wrong passcode: exit 3, the store's words" || bad "wrong passcode: $c $(cat "$W/o")"
 chmod 644 "$W/wrong.pass"; "$BIN" --realm example.com --account ann@example.com --data-dir "$W/ann" --passcode-file "$W/wrong.pass" status >"$W/o" 2>&1
@@ -139,17 +139,17 @@ echo "x" | "$BIN" --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --ac
 echo "x" | hc ann send "$G" 2>"$W/e" >/dev/null; grep -qF "alpha software" "$W/e" && bad "a notice in --json mode" || ok "no notice with --json"
 echo "x" | HEARTH_CHAT_NO_ALPHA_NOTICE=1 "$BIN" --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account ann@example.com --data-dir "$W/ann" --token-fd 3 --passcode-file "$W/ann.pass" send "$G" 3<"$W/ann.token" 2>"$W/e" >/dev/null
 grep -qF "alpha software" "$W/e" && bad "the env var did not silence it" || ok "HEARTH_CHAT_NO_ALPHA_NOTICE=1 silences it"
-mk dan dan@example.com 'pin:550912'
+mk dan dan@example.com 'words:acid zoom hurry mango'
 HEARTH_CHAT_NO_ALPHA_NOTICE=1 hc dan setup 2>"$W/e" >/dev/null
 grep -qF "the server cannot recover them" "$W/e" && grep -qF "No external security review" "$W/e" && grep -qF "end-to-end encrypted" "$W/e" && ok "setup explains the alpha (even with the env var)" || bad "setup text: $(cat "$W/e")"
 
 # setting chat up again (0.1.1, format-v1 8.5). A device registered but not on its account's signed list (cat's
 # tablet waiting for approval) is left out of a new chat, said in one line, never fatal:
-mk cat2 cat@example.com 'pin:246813'
+mk cat2 cat@example.com 'words:acorn zoom hurry mango'
 hc cat2 setup --label tablet --join >/dev/null
 t dan new cat@example.com; jhas '.type=="skipped" and .address=="cat@example.com"' && has '"type":"conversation"' && ok "dan's chat with cat leaves her unapproved tablet out, and starts" || bad "skipped: $(cat "$W/o")"
 # bob sets chat up again on a fresh terminal (a new identity, the old devices' files gone): his old devices go
-mk bobnew bob@example.com 'pin:918273'
+mk bobnew bob@example.com 'words:action zoom hurry mango'
 t bobnew setup --label reinstall; [ "$(grep -c '"type":"removed-device"' "$W/o")" = 2 ] && ok "bob's new setup removes his two old devices from the relay" || bad "re-setup: $(cat "$W/o")"
 t bob sync; c=$?; [ $c != 0 ] && ok "an old device of bob's is refused by the relay now (exit $c)" || bad "old device still accepted: $(cat "$W/o")"
 t ann new bob@example.com; c=$?
@@ -167,8 +167,8 @@ G4=$(hc dan new bob@example.com | grep '^{' | jq -r 'select(.type=="conversation
 echo "hello again bob" | hc dan send "$G4" >/dev/null
 t bobnew read "$G4"; has "hello again bob" && ok "a third party's new chat reaches bob's new device" || bad "dan to bobnew: $(cat "$W/o")"
 # an account whose only device the relay hands out is not on its list: refused, naming the person (exit 4)
-mk eve eve@example.com 'pin:135792'; hc eve setup >/dev/null
-mk fay fay@example.com 'pin:864200'; mk fay2 fay@example.com 'pin:864201'
+mk eve eve@example.com 'words:acts zoom hurry mango'; hc eve setup >/dev/null
+mk fay fay@example.com 'words:acorn acts hurry mango'; mk fay2 fay@example.com 'words:acorn acts hurry zoom'
 F1=$(hc fay setup | grep '^{' | jq -r 'select(.type=="device") | .device'); hc fay2 setup --join >/dev/null
 curl -s -X DELETE -H 'Authorization: Bearer fay@example.com' "http://127.0.0.1:$PORT/api/v1/chat/devices/$F1" >/dev/null
 t eve new fay@example.com; c=$?

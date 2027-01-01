@@ -143,11 +143,11 @@ final class ScenarioTests: XCTestCase {
         XCTAssertThrowsError(try checkPasscode(passcode: .pin(digits: "12345")), "a 5-digit PIN is refused")
         XCTAssertLessThan(passcodeStrength(passcode: .pin(digits: "123456")), passcodeStrength(passcode: .pin(digits: "402917")))
 
-        let annPass = Passcode.animals(picks: Data([0, 1, 2, 3, 4, 5, 6, 7, 8]))
+        let annPass = Passcode.words(text: "abacus zoning hurry mango")
         let bobPass = Passcode.passphrase(text: "correct horse battery staple")
         let ann = try Dev(relay, "ann@example.com", dir, annPass, .everyOpen)
         let bob = try Dev(relay, "bob@example.com", dir, bobPass, .daily)
-        let cat = try Dev(relay, "cat@example.com", dir, .pin(digits: "731406"), .weekly)
+        let cat = try Dev(relay, "cat@example.com", dir, .words(text: "abdomen zoom hurry mango"), .weekly)
         XCTAssertGreaterThanOrEqual(bob.secret.calls, 2, "the store asked the device secret (the wrap, the cached unlock)")
 
         // ann starts a conversation with bob: a message request on bob's side
@@ -249,18 +249,18 @@ final class ScenarioTests: XCTestCase {
         try bob.client.setVerified(address: "ann@example.com", verified: true)
         try bob.store.saveClient(client: bob.client)
         XCTAssertTrue(try bob.store.loadClient()!.isVerified(address: "ann@example.com"))
-        let c1 = try bob.store.beginChangePasscode(old: bobPass, new: .pin(digits: "40291733"))
+        let c1 = try bob.store.beginChangePasscode(old: bobPass, new: .words(text: "acorn zoom hurry mango"))
         let c2 = try bob.store.continueChangePasscode(mixedOld: bob.secret.mix(challenge: c1))
         try bob.store.finishChangePasscode(mixedNew: bob.secret.mix(challenge: c2))
         try bob.store.lock()
         XCTAssertThrowsError(try bob.store.unlock(passcode: bobPass), "the old passcode no longer opens it")
-        let ch = try bob.store.beginUnlock(passcode: .pin(digits: "40291733"))
+        let ch = try bob.store.beginUnlock(passcode: .words(text: "acorn zoom hurry mango"))
         try bob.store.finishUnlock(mixed: bob.secret.mix(challenge: ch))
         try bob.store.cacheUnlock(mixed: bob.secret.mix(challenge: bob.store.sessionChallenge()))
         XCTAssertEqual(try bob.store.loadClient()!.deviceId(), bob.deviceId)
         try bob.store.lockHard()
         XCTAssertThrowsError(try bob.store.resume()) { e in XCTAssertEqual(e as? ChatError, .NoSession) }
-        try bob.store.unlock(passcode: .pin(digits: "40291733"))
+        try bob.store.unlock(passcode: .words(text: "acorn zoom hurry mango"))
 
         // several threads at once
         let group = DispatchGroup()

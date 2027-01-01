@@ -127,11 +127,11 @@ fun main(args: Array<String>) {
     check(throws<ChatException.Passcode> { checkPasscode(Passcode.Pin("12345")) } != null, "a 5-digit PIN is refused")
     check(passcodeStrength(Passcode.Pin("123456")) < passcodeStrength(Passcode.Pin("402917")), "the strength meter sees a run")
 
-    val annPass = Passcode.Animals(byteArrayOf(0, 1, 2, 3, 4, 5, 6, 7, 8))
+    val annPass = Passcode.Words("abacus zoning hurry mango")
     val bobPass = Passcode.Passphrase("correct horse battery staple")
     val ann = Dev(relay, "ann@example.com", dir, annPass, UnlockWindow.EVERY_OPEN)
     val bob = Dev(relay, "bob@example.com", dir, bobPass, UnlockWindow.DAILY)
-    val cat = Dev(relay, "cat@example.com", dir, Passcode.Pin("731406"), UnlockWindow.WEEKLY)
+    val cat = Dev(relay, "cat@example.com", dir, Passcode.Words("abdomen zoom hurry mango"), UnlockWindow.WEEKLY)
     check(ann.secret.calls >= 1 && bob.secret.calls >= 2, "the stores asked the device secret (the wrap; the cached unlock for daily)")
 
     // ann starts a conversation with bob: a message request on bob's side
@@ -232,12 +232,12 @@ fun main(args: Array<String>) {
     check(bob.store.loadClient()!!.isVerified("ann@example.com") && bob.client.trustInfo("ann@example.com").verified, "the verified mark is kept in the client state")
 
     // the passcode changed in three steps around two device-secret answers (a key behind a prompt), then lockHard
-    val c1 = bob.store.beginChangePasscode(bobPass, Passcode.Pin("40291733"))
+    val c1 = bob.store.beginChangePasscode(bobPass, Passcode.Words("acorn zoom hurry mango"))
     val c2 = bob.store.continueChangePasscode(bob.secret.mix(c1))
     bob.store.finishChangePasscode(bob.secret.mix(c2))
     bob.store.lock()
     check(throws<ChatException.WrongPasscode> { bob.store.unlock(bobPass) } != null, "the old passcode no longer opens the store")
-    val ch = bob.store.beginUnlock(Passcode.Pin("40291733"))
+    val ch = bob.store.beginUnlock(Passcode.Words("acorn zoom hurry mango"))
     bob.store.finishUnlock(bob.secret.mix(ch))
     bob.store.cacheUnlock(bob.secret.mix(bob.store.sessionChallenge()))
     check(bob.store.loadClient()!!.deviceId() == bob.deviceId, "the new passcode opens it (two steps), the data kept")
@@ -245,7 +245,7 @@ fun main(args: Array<String>) {
     check(bob.store.status().resumable, "the unlock was cached for this boot")
     bob.store.lockHard()
     check(throws<ChatException.NoSession> { bob.store.resume() } != null, "lockHard: the next open needs the passcode")
-    bob.store.unlock(Passcode.Pin("40291733"))
+    bob.store.unlock(Passcode.Words("acorn zoom hurry mango"))
 
     // several threads at once on one client and one store (the apps' background dispatchers)
     val pool = Executors.newFixedThreadPool(6)

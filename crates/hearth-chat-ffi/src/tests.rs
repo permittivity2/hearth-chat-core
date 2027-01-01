@@ -36,8 +36,16 @@ fn tmp(name: &str) -> std::path::PathBuf {
     std::fs::create_dir_all(&d).unwrap();
     d.join("chat.store")
 }
+/// A test passcode of four words made from a label (0.2.0: the strict rule has no PIN, so the old tests' "pins" are
+/// fixed test words, one set of four for each label; fewer than 4 characters make a one-word passcode the rules refuse).
 fn pin(p: &str) -> Passcode {
-    Passcode::Pin { digits: p.into() }
+    let list = hearth_chat_store::words::wordlist();
+    if p.len() < 4 {
+        return Passcode::Words { text: list[p.len()].to_string() };
+    }
+    let words: Vec<&str> =
+        (0..4).map(|i| list[p.bytes().enumerate().map(|(j, b)| (b as usize + 3) * (j + 1 + i * 7)).sum::<usize>() % list.len()]).collect();
+    Passcode::Words { text: words.join(" ") }
 }
 
 #[test]
@@ -46,13 +54,38 @@ fn free_functions() {
     assert_eq!(self_test(), "ok");
     assert!(alpha_notice().starts_with("Hearth Chat is alpha software."));
     assert_eq!(animal_names().len(), 24);
-    assert_eq!(passcode_rules().min_pin_digits, 6);
-    assert!(check_passcode(pin("12345")).is_err());
-    assert!((check_passcode(Passcode::Animals { picks: vec![0, 1, 10, 19, 20, 21, 23] }).unwrap() - 30.70).abs() < 0.01);
-    assert!(check_passcode(Passcode::Animals { picks: vec![0, 1, 2, 3, 4, 5, 0] }).is_err(), "no repeats");
-    assert!(passcode_strength(pin("123456")) < passcode_strength(pin("402917")));
+    let r = passcode_rules();
+    assert!(!r.allow_pin && r.min_words == 4 && r.generated_words == 4 && r.wordlist_len == 7772);
+    assert_eq!(r.kdf_memory_kib, 256 * 1024);
+    // the strict rule: no PIN, 10 animals, 4+ words
+    assert!(check_passcode(Passcode::Pin { digits: "40291733".into() }).is_err(), "no PIN");
+    assert!(check_passcode(Passcode::Animals { picks: vec![0, 1, 10, 19, 20, 21, 23] }).is_err(), "7 animals are not enough");
+    assert!((check_passcode(Passcode::Animals { picks: (0..10).collect() }).unwrap() - 42.69).abs() < 0.01);
+    assert!(check_passcode(Passcode::Animals { picks: vec![0, 1, 2, 3, 4, 5, 6, 7, 8, 0] }).is_err(), "no repeats");
+    assert!((check_passcode(Passcode::Words { text: "Abacus-zoning hurry  mango".into() }).unwrap() - 51.70).abs() < 0.01);
+    assert!(check_passcode(Passcode::Words { text: "abacus zoning hurry".into() }).is_err());
+    assert!(check_passcode(pin("abc")).is_err());
+    assert!(passcode_strength(pin("abc")) < passcode_strength(pin("402917")));
     assert_eq!(retry_delay_ms(5), 30_000);
-    assert_eq!(format!("{:?}", pin("402917")), "Passcode(Pin)", "Debug never shows a passcode");
+    assert_eq!(format!("{:?}", pin("402917")), "Passcode(Words)", "Debug never shows a passcode");
+    // the words: one generator for every client, the shape check, the sheet, the wipe
+    let w = generate_passcode_words().unwrap();
+    assert_eq!(w.len(), 4);
+    assert!(w.iter().all(|x| is_passcode_word(x.to_uppercase())));
+    assert_eq!(passcode_wordlist().len(), 7772);
+    assert_eq!(normalize_passcode_words(format!(" {} ", w.join(" - ").to_uppercase())).unwrap(), w.join(" "));
+    assert_eq!(check_passcode_words_shape(w.join("-")).unwrap(), 4);
+    assert!(matches!(check_passcode_words_shape("abacus zoning".into()), Err(ChatError::Passcode { .. })));
+    let sheet = recovery_sheet(w.clone(), "ann@example.com".into(), "31 December 2026".into()).unwrap();
+    assert_eq!(sheet.qr_payload, format!("hearth-words:v1:{}", w.join("-")));
+    assert_eq!(parse_recovery_qr(sheet.qr_payload.clone()).unwrap(), w);
+    assert!(parse_recovery_qr(w.join("-")).is_err());
+    assert!(!format!("{sheet:?}").contains(&w[0]));
+    let gone = tmp("wipe");
+    std::fs::write(&gone, b"an alpha store").unwrap();
+    wipe_local_chat_store(gone.to_string_lossy().into()).unwrap();
+    assert!(!gone.exists());
+    wipe_local_chat_store(gone.to_string_lossy().into()).unwrap(); // already gone is fine
 }
 
 #[test]

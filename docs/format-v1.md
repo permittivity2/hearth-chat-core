@@ -368,7 +368,9 @@ caches -- is encrypted **by the app itself**, in addition to whatever the device
   hearth-cli, with `hearth-chat-store v1 device` prepended to the challenge in that file form);
   `wrap = HKDF-SHA-256(salt = salt16, ikm = s || d, info = "hearth-chat-store v1 wrap")`;
   the header keeps `XChaCha20-Poly1305(wrap, nonce24, data key, aad = "hearth-chat-store v1 data key " || kind)`.
-- **Argon2id parameters**: default m = 65536 KiB, t = 3, p = 1; minimum (refused below, on creation and on opening)
+- **Argon2id parameters**: default (a NEW store, 0.2.0) m = 262144 KiB (**256 MiB**), t = 3, p = 1 -- 0.37 s on a desktop,
+  0.42 s on a 2025 flagship phone (Galaxy Z Fold7), about 260 MB of memory for that moment; 0.1.x made stores with
+  m = 65536 KiB, and they open at the parameters they recorded; minimum (refused below, on creation and on opening)
   m = 19456 KiB, t = 2, p = 1; maximum m = **256 MiB** (0.1.2; 0.1.1 took 1 GiB: a header that asks for more is refused
   at open as tampered with, so it cannot make a phone allocate a gigabyte), t = 16, p = 8. Kept in the header, so a
   store keeps working when the defaults move.
@@ -386,8 +388,8 @@ another name. The search index is records of namespace `fts` (a word -> its docu
 
 ### 12.3 The header
 
-The record `header`, CBOR, not encrypted (it holds no secret in clear): `v` (**2** since 0.1.2; 1 before), `kind` (pin |
-passphrase | animals: which entry screen to show), `m`, `t`, `p`, `salt`, `wrapped`, `window` (every-open | daily |
+The record `header`, CBOR, not encrypted (it holds no secret in clear): `v` (**2** since 0.1.2; 1 before), `kind` (words | pin |
+passphrase | animals: which entry screen to show; `words` since 0.2.0), `m`, `t`, `p`, `salt`, `wrapped`, `window` (every-open | daily |
 weekly), `wipe` (0 = off, else at least 5), `failed`, `last_failed` (ms), `mac`, an optional `session`, and in v2:
 `not_before` (ms, wall clock), `last_seen` (ms: the latest wall-clock time the store was written at), optionally
 `nb_boot` + `nb_mono` (the "not before" on the monotonic clock of that boot), `cmac`, `gen` (the generation) and `rdig`
@@ -462,13 +464,36 @@ weekly), `wipe` (0 = off, else at least 5), `failed`, `last_failed` (ms), `mac`,
 
 ### 12.5 Passcodes
 
-The canonical bytes carry the kind: `hc-pin-v1:` + digits (at least 6), `hc-pass-v1:` + the text as given (at least 12
-characters; the platform passes Unicode NFC), `hc-animals-v1:` + the picked names joined by `,` (7 to 10 picks, in
-order, no repeats; the browser asks for at least 9). The 24 animals, in their fixed order (an animal id is the index):
+**The default, since 0.2.0 ("strict"): four words Hearth generates.** The core draws them (`words::generate_words`, the
+OS CSPRNG, rejection sampling: uniform) from a list of **7,772 words**: the EFF large wordlist (7,776 words, EFF 2016,
+CC BY 3.0 US) without its four entries that contain a hyphen (`drop-down`, `felt-tip`, `t-shirt`, `yo-yo`), so a hyphen
+can separate words; order and spelling the EFF's (`crates/hearth-chat-store/src/wordlist/eff-large.txt`, never changed).
+Four words are 4 x log2(7772) = **51.7 bits**, 12.9 more for each word added. What a person types is made canonical by
+`words::normalize_words`: split at every non-letter, lowercase, joined by single spaces; at least 4 and at most 16
+words, every one on the list; a scanned QR payload (below) is accepted. Canonical bytes: `hc-words-v1:` + the words
+separated by single spaces.
+
+**The recovery sheet's QR payload:** `hearth-words:v1:` + the words, lowercase, separated by single hyphens
+(`hearth-words:v1:abacus-zoning-hurry-mango`), nothing else. The core makes the sheet's content
+(`words::recovery_sheet`: title, words, the words on one line, the payload, the one-line warning, "Made on <date> for
+<address>") and keeps none of it.
+
+**The strict rule** (`Rules::strict()`, the default): 4 or more list words; or exactly 10 animals (42.7 bits); or a
+passphrase the dictionary-aware estimate (`strength`) rates High (2^40 guesses or more and four or more uncommon
+words). **No PIN.** The weaker rules (`Rules::apps()`, `Rules::web()`: a 6-digit PIN, a 12-character passphrase, 7 to
+10 animals, the browser 9) stay in the code behind those names for a later opt-in mode and are offered by no client.
+
+The other canonical bytes carry the kind: `hc-pin-v1:` + digits, `hc-pass-v1:` + the text as given (the platform passes
+Unicode NFC), `hc-animals-v1:` + the picked names joined by `,` (in order, no repeats). The 24 animals, in their fixed
+order (an animal id is the index):
 dog, cat, gerbil, hamster, monkey, elephant, giraffe, penguin, badger, lion, water-buffalo, snake, butterfly, ant,
 grasshopper, scorpion, raccoon, marmot, turkey, black-bear, camel-spider, octopus, owl, frog. Never reordered or
 renamed: a passcode made from them is a key. 7 picks are 24!/17! = 1,744,364,160 orders (30.7 bits), 10 picks
 7,117,005,772,800 (42.7 bits).
+
+**No migration from the alpha.** A store of 0.1.x (a PIN, 7 animals, 64 MiB) still opens at the parameters it
+recorded, but no client upgrades it: when the server says chat was reset, the client calls `wipe_local_chat_store`
+(records and header erased without opening the store) and sets chat up again with four new words.
 
 ## 13. Compatibility of 0.1.2 with 0.1.1
 
@@ -480,6 +505,17 @@ renamed: a passcode made from them is a key. 7 picks are 24!/17! = 1,744,364,160
   `pending_replacement(s)`; `remove_stale(gid, now_ms)`; `stale_own_devices` answers a `Result`; `CoreError` gains
   `RefetchRequired` and `ReplaceNeedsConfirmation`; the store's `Context` gains `mono_ms`, `finish_create` takes the
   counter key, `get`/`list` answer zeroed buffers; `SessionKeyStore`, `DeviceSecret::floor`/`set_floor`, `Clock`.
+
+## 13b. Compatibility of 0.2.0 with 0.1.2
+
+- **Store:** format v2 unchanged. A new store has `kind` `words` and Argon2id 256 MiB; a 0.1.2 store opens in 0.2.0 at
+  its recorded parameters (and is to be wiped, 12.5). A `words` store does not open in 0.1.2 (an unknown kind).
+- **API:** `Rules::strict()` is the default and refuses a PIN; `PasscodeKind::Words`, `Passcode::words`,
+  `Passcode::from_typed`, the `words` module, `wipe_local_chat_store`, `KdfParams::ALPHA`, `Store::kdf_params`,
+  `Rules::open_existing`; the FFI `Passcode.Words`, `PasscodeRules` gains fields, new free functions
+  (`generatePasscodeWords`, `normalizePasscodeWords`, `checkPasscodeWordsShape`, `isPasscodeWord`, `passcodeWordlist`,
+  `recoverySheet`, `parseRecoveryQr`, `wipeLocalChatStore`); the WASM free functions of the same names; `hearth-chat
+  words` and `wipe-local`. `from_animals` now takes exactly 10.
 
 ## 14. Compatibility of revision M1 with M0
 

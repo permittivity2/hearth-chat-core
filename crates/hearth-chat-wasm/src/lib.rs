@@ -485,9 +485,76 @@ impl SessionKeyStore for PageSessionKeys {
         self.0.remove(name)
     }
 }
+/// The passcode under the STRICT rule (0.2.0): `words` (4 or more words of the list; what Hearth generated), `animals`
+/// (exactly 10), or `passphrase` (rated High). `pin` is refused.
 fn passcode(kind: &str, text: &str) -> Res<Passcode> {
-    let k = PasscodeKind::parse(kind).ok_or("the passcode kind is pin, passphrase or animals")?;
-    Passcode::parse(k, text, &Rules::web()).map_err(es)
+    let k = PasscodeKind::parse(kind).ok_or("the passcode kind is words, animals or passphrase")?;
+    Passcode::parse(k, text, &Rules::strict()).map_err(es)
+}
+
+/// Four random words for a new Hearth passcode, as a JSON array of strings: drawn by the core from the browser's
+/// CSPRNG (`crypto.getRandomValues`), uniformly, 51.7 bits. The one function every client calls; a page must never
+/// make up words or offer a shuffle of its own.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn generate_passcode_words() -> Res<String> {
+    Ok(json!(hearth_chat_store::words::generate_passcode_words().map_err(es)?).to_string())
+}
+
+/// What a person typed (or a scanned recovery QR) as the canonical words: lowercase, single spaces; an error sentence
+/// (never the word itself) otherwise.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn normalize_passcode_words(text: &str) -> Res<String> {
+    hearth_chat_store::words::normalize_words(text).map_err(es)
+}
+
+/// The right shape (4 or more words, every one on the list)? The number of words, or an error sentence.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn check_passcode_words_shape(text: &str) -> Res<u32> {
+    hearth_chat_store::words::check_words_shape(text).map(|n| n as u32).map_err(es)
+}
+
+/// The list the words come from, as a JSON array (7,772 words, sorted): for type-ahead.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn passcode_wordlist() -> String {
+    json!(hearth_chat_store::words::wordlist()).to_string()
+}
+
+/// The strict rule in numbers, as JSON: `{allow_pin, min_words, generated_words, wordlist_len, kdf_memory_kib}`.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn passcode_rules() -> String {
+    let r = Rules::strict();
+    json!({"allow_pin": r.allow_pin, "min_words": r.min_words, "generated_words": hearth_chat_store::words::GENERATED_WORDS,
+        "wordlist_len": hearth_chat_store::words::WORDLIST_LEN, "kdf_memory_kib": KdfParams::DEFAULT.m_kib})
+    .to_string()
+}
+
+/// The recovery sheet's content as JSON: `{title, words, words_line, qr_payload, warning, made_on}`. `words_json` is a
+/// JSON array of the words. The QR payload is `hearth-words:v1:` and the words joined by hyphens. Nothing is kept.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn recovery_sheet(words_json: &str, address: &str, date: &str) -> Res<String> {
+    let words: Vec<String> = serde_json::from_str(words_json).map_err(|_| "the words are a JSON array of strings".to_string())?;
+    let s = hearth_chat_store::words::recovery_sheet(&words, address, date).map_err(es)?;
+    Ok(json!({"title": s.title, "words": s.words, "words_line": s.words_line, "qr_payload": s.qr_payload, "warning": s.warning,
+        "made_on": s.made_on})
+    .to_string())
+}
+
+/// The words of a scanned recovery QR payload as a JSON array; an error when it is not one.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn parse_recovery_qr(payload: &str) -> Res<String> {
+    Ok(json!(hearth_chat_store::words::parse_qr_payload(payload).map_err(es)?).to_string())
+}
+
+/// Erase the local chat store without opening it (any format, any parameters): what the page calls when the server
+/// says chat was reset. Answers the same JSON as [`ChatStore::take_changes`] (`{"cleared": true, "changes": []}`): the
+/// page clears its IndexedDB store of records and starts again from nothing; nothing is migrated.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen)]
+pub fn wipe_local_chat_store() -> Res<String> {
+    let mut b = JournalBackend::load(vec![]);
+    hearth_chat_store::wipe_local_chat_store(&mut b).map_err(es)?;
+    let (cleared, changes) = b.take_changes();
+    Ok(json!({"cleared": cleared, "changes": changes.iter().map(|(n, v)| json!([n, v.as_ref().map(|x| b64(x))])).collect::<Vec<_>>()})
+        .to_string())
 }
 fn mixed32(b: &[u8]) -> Res<[u8; 32]> {
     b.try_into().map_err(|_| "the device secret's answer is 32 bytes".to_string())
@@ -729,6 +796,27 @@ impl ChatStore {
 mod tests {
     use super::*;
 
+    const WORDS: &str = "abacus zoning hurry mango";
+    const NEW_WORDS: &str = "abdomen zoom hurry mango";
+
+    #[test]
+    fn the_words_surface() {
+        let w: Vec<String> = serde_json::from_str(&generate_passcode_words().unwrap()).unwrap();
+        assert_eq!(w.len(), 4);
+        assert_eq!(normalize_passcode_words(&w.join(" - ").to_uppercase()).unwrap(), w.join(" "));
+        assert_eq!(check_passcode_words_shape(&w.join("-")).unwrap(), 4);
+        assert!(check_passcode_words_shape("abacus zoning").is_err());
+        let sheet: Value = parse(&recovery_sheet(&json!(w).to_string(), "ann@example.com", "31 December 2026").unwrap()).unwrap();
+        assert_eq!(sheet["qr_payload"], format!("hearth-words:v1:{}", w.join("-")));
+        let back: Vec<String> = serde_json::from_str(&parse_recovery_qr(sheet["qr_payload"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!(back, w);
+        assert_eq!(parse(&passcode_rules()).unwrap()["kdf_memory_kib"], 262144);
+        assert_eq!(parse(&passcode_wordlist()).unwrap().as_array().unwrap().len(), 7772);
+        assert_eq!(parse(&wipe_local_chat_store().unwrap()).unwrap()["cleared"], true);
+        assert!(passcode("pin", "40291733").is_err());
+        assert!(passcode("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger").is_err(), "9 animals");
+    }
+
     #[test]
     fn self_test_passes_natively() {
         assert_eq!(super::self_test(), "ok");
@@ -764,7 +852,7 @@ mod tests {
         let mut s = ChatStore::load("[]").unwrap();
         let ck = dev.mix(&counter_challenge().try_into().unwrap()).unwrap();
         s.set_counter_key(&ck, 10.0, "boot").unwrap();
-        let ch = s.begin_create("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", "daily", 0).unwrap();
+        let ch = s.begin_create("words", WORDS, "daily", 0).unwrap();
         s.finish_create(&dev.mix(&ch.try_into().unwrap()).unwrap(), 10.0, "boot").unwrap();
         s.save_client(&b).unwrap();
         s.index("m1", "hello").unwrap();
@@ -772,13 +860,10 @@ mod tests {
         let recs: Vec<Value> = changes["changes"].as_array().unwrap().iter().filter(|c| !c[1].is_null()).cloned().collect();
         let mut s2 = ChatStore::load(&Value::Array(recs).to_string()).unwrap();
         assert!(s2.is_locked());
-        assert!(
-            s2.begin_unlock("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", 20.0, "boot").is_err(),
-            "no counter key yet"
-        );
+        assert!(s2.begin_unlock("words", WORDS, 20.0, "boot").is_err(), "no counter key yet");
         s2.set_counter_key(&ck, 20.0, "boot").unwrap();
         assert_eq!(parse(&s2.status(20.0, "boot").unwrap()).unwrap()["counters_verified"], true);
-        let ch = s2.begin_unlock("animals", "dog cat gerbil hamster monkey elephant giraffe penguin badger", 20.0, "boot").unwrap();
+        let ch = s2.begin_unlock("words", WORDS, 20.0, "boot").unwrap();
         s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 20.0, "boot").unwrap();
         let b2 = s2.load_client().unwrap().unwrap();
         assert_eq!(b2.device_id(), b.device_id());
@@ -794,20 +879,21 @@ mod tests {
         assert_eq!(parse(&b3.trust_info("zed@example.com")).unwrap()["known"], false);
 
         // change the passcode in three calls, without rebuilding the store; the window and lock_hard
-        let old = "dog cat gerbil hamster monkey elephant giraffe penguin badger";
-        let ch1 = s2.begin_change_passcode("animals", old, "pin", "40291733", 30.0, "boot").unwrap();
+        let old = WORDS;
+        assert!(s2.begin_change_passcode("words", old, "pin", "40291733", 30.0, "boot").is_err(), "no PIN under the strict rule");
+        let ch1 = s2.begin_change_passcode("words", old, "words", NEW_WORDS, 30.0, "boot").unwrap();
         let ch2 = s2.continue_change_passcode(&dev.mix(&ch1.try_into().unwrap()).unwrap(), 30.0, "boot").unwrap();
         s2.finish_change_passcode(&dev.mix(&ch2.try_into().unwrap()).unwrap()).unwrap();
         assert_eq!(&s2.get("state", "device").unwrap().unwrap(), &b3.save(), "the data is still there");
         s2.set_policy("daily", 0).unwrap();
         s2.lock();
         assert!(
-            s2.begin_unlock("animals", old, 40.0, "boot").is_err() || {
-                let ch = s2.begin_unlock("animals", old, 40.0, "boot").unwrap();
+            s2.begin_unlock("words", old, 40.0, "boot").is_err() || {
+                let ch = s2.begin_unlock("words", old, 40.0, "boot").unwrap();
                 s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 40.0, "boot").is_err()
             }
         );
-        let ch = s2.begin_unlock("pin", "40291733", 50.0, "boot").unwrap();
+        let ch = s2.begin_unlock("words", NEW_WORDS, 50.0, "boot").unwrap();
         s2.finish_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 50.0, "boot").unwrap();
         let ch = s2.session_challenge(50.0, "boot").unwrap();
         s2.cache_unlock(&dev.mix(&ch.try_into().unwrap()).unwrap(), 50.0, "boot").unwrap();

@@ -5,7 +5,7 @@
 //! ```text
 //! hearth-chat [--json] --realm BD --account ADDR [--api URL] [--token-fd N] [--passcode-fd N | --passcode-file F] COMMAND ...
 //!   setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N]   make this terminal a device
-//!   status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change
+//!   status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change | words | wipe-local
 //!   ls | requests | accept C | decline C | block C
 //!   new ADDRESS... [--name N]          send C|ADDRESS [--reply ID]  (the text on standard input)
 //!   read C [--since N] [--limit N] [--follow] [--offline]       sync | wait [--timeout N]
@@ -32,7 +32,7 @@ use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::format::safety;
 use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing};
-use hearth_chat_store::{KdfParams, LockPolicy, Passcode, StoreError, UnlockWindow};
+use hearth_chat_store::{KdfParams, LockPolicy, Passcode, Rules, StoreError, UnlockWindow};
 use out::Out;
 use serde_json::{json, Value};
 use state::{now_ms, DirLock, State};
@@ -168,10 +168,10 @@ impl Args {
 /// The passcode from what the caller named, else the person at the terminal.
 fn passcode(cx: &mut Cx, kind: hearth_chat_store::PasscodeKind) -> R<Passcode> {
     if let Some(fd) = cx.passcode_fd.take() {
-        return tty::from_fd(fd).map_err(|e| Fail(LOCKED, e));
+        return tty::from_fd(fd, &Rules::open_existing()).map_err(|e| Fail(LOCKED, e));
     }
     if let Some(f) = &cx.passcode_file {
-        return tty::from_file(f).map_err(|e| Fail(LOCKED, e));
+        return tty::from_file(f, &Rules::open_existing()).map_err(|e| Fail(LOCKED, e));
     }
     match tty::Tty::open() {
         Some(mut t) => t.passcode(kind).map_err(|e| Fail(LOCKED, e)),
@@ -1060,6 +1060,20 @@ fn status_json(st: &State) -> R<Value> {
 
 // ---- the commands ---------------------------------------------------------------------------------------------------------
 
+/// `YYYY-MM-DD` (UTC) of a time in milliseconds since the epoch.
+fn utc_date(ms: u64) -> String {
+    let z = (ms / 86_400_000) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    format!("{:04}-{:02}-{:02}", if m <= 2 { y + 1 } else { y }, m, d)
+}
+
 fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> R<i32> {
     let a = Args::parse(raw)?;
     let pos = |i: usize, u: &str| -> R<String> { a.pos.get(i).cloned().ok_or_else(|| Fail(USAGE, format!("usage: hearth-chat {u}"))) };
@@ -1080,9 +1094,9 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let n: usize = a.num("key-packages")?.unwrap_or(50) as usize;
             // the passcode first: nothing is registered if none is set
             let pass = if let Some(fd) = cx.passcode_fd.take() {
-                tty::from_fd(fd).map_err(|e| Fail(USAGE, e))?
+                tty::from_fd(fd, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
             } else if let Some(f) = &cx.passcode_file {
-                tty::from_file(f).map_err(|e| Fail(USAGE, e))?
+                tty::from_file(f, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
             } else {
                 tty::Tty::open()
                     .ok_or("setting up needs a passcode: run it in a terminal, or give --passcode-fd N / --passcode-file FILE")?
@@ -1160,6 +1174,41 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             );
         }
 
+        // four new words for a passcode (the core's generator: the same function the apps and the browser call), with
+        // the recovery sheet's content for this account. Prints the words: run it where nobody watches.
+        "words" => {
+            let words = hearth_chat_store::words::generate_passcode_words().map_err(|e| Fail(USAGE, e.to_string()))?;
+            let sheet = hearth_chat_store::words::recovery_sheet(&words, &cx.address, &utc_date(state::now_ms()))
+                .map_err(|e| Fail(USAGE, e.to_string()))?;
+            cx.out.emit(
+                json!({"type": "words", "words": sheet.words, "qr_payload": sheet.qr_payload, "title": sheet.title, "warning": sheet.warning, "made_on": sheet.made_on}),
+                Some(format!(
+                    "{}\n\n    {}\n\n{}\n{}\nQR code text: {}",
+                    sheet.title,
+                    sheet.words.join("  "),
+                    sheet.warning,
+                    sheet.made_on,
+                    sheet.qr_payload
+                )),
+            );
+        }
+
+        // the server said chat was reset: erase the chats on this terminal without opening them (no migration)
+        "wipe-local" => {
+            let path = state::store_path(&cx.dir);
+            let mut b = hearth_chat_store::FileBackend::open(&path).map_err(|e| Fail(USAGE, e.to_string()))?;
+            hearth_chat_store::wipe_local_chat_store(&mut b).map_err(|e| Fail(USAGE, e.to_string()))?;
+            for p in [path, cx.dir.join("device.secret")] {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(Fail(USAGE, format!("{}: {e}", p.display()))),
+                }
+            }
+            *slot = None;
+            cx.out.emit(json!({"type": "wiped"}), Some("the chats on this terminal are erased. Run `setup` to set chat up again.".into()));
+        }
+
         "lock" => {
             if slot.is_none() {
                 *slot = Some(State::open_locked(&cx.dir)?);
@@ -1208,9 +1257,9 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let kind = slot.as_ref().unwrap().store.status(&state::context()).map_err(|e| store_words(&e))?.kind;
             let old = passcode(cx, kind)?;
             let new = if let Some(fd) = cx.new_passcode_fd.take() {
-                tty::from_fd(fd).map_err(|e| Fail(USAGE, e))?
+                tty::from_fd(fd, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
             } else if let Some(f) = &cx.new_passcode_file {
-                tty::from_file(f).map_err(|e| Fail(USAGE, e))?
+                tty::from_file(f, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
             } else {
                 tty::Tty::open()
                     .ok_or("the new passcode: --new-passcode-fd N, --new-passcode-file FILE, or a terminal")?
@@ -1914,7 +1963,7 @@ descriptor or a 0600 file, never taken from the command line. Message text is re
 
 commands:
   setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N|off]
-  status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change
+  status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change | words | wipe-local
   ls | requests | accept C | decline C | block C
   new ADDRESS... [--name N] | send C|ADDRESS [--reply ID] | react C MSG_ID EMOJI | name C
   read C [--since N] [--limit N] [--follow] [--offline] | sync | wait [--timeout N]
@@ -1931,7 +1980,7 @@ options:
   --api URL                 https://api.BASE_DOMAIN/api/v1 by default
   --data-dir DIR            the device's directory (default ${XDG_DATA_HOME:-~/.local/share}/hearth-chat/REALM/ACCOUNT)
   --token-fd N              read the API token from descriptor N
-  --passcode-fd N           read the passcode (pin:DIGITS, passphrase:TEXT or animals:NAME,...) from descriptor N
+  --passcode-fd N           read the passcode (words:FOUR WORDS, animals:NAME,... or passphrase:TEXT) from descriptor N
   --passcode-file FILE      the same from a file of mode 0600
   --new-passcode-fd N / --new-passcode-file FILE   for passcode-change
   --ca FILE                 trust this CA too (a realm with its own CA)
@@ -2078,4 +2127,16 @@ fn main2(argv: Vec<String>) -> R<i32> {
         st.lock_memory();
     }
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc_date;
+
+    #[test]
+    fn a_date_from_milliseconds() {
+        assert_eq!(utc_date(0), "1970-01-01");
+        assert_eq!(utc_date(1_798_675_200_000), "2026-12-31");
+        assert_eq!(utc_date(1_709_164_800_000), "2024-02-29");
+    }
 }

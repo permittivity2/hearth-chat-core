@@ -43,7 +43,7 @@ What it does not promise (`docs/format-v1.md` 12.4, `docs/mobile-bindings.md` "T
 - Whoever holds **both** the store file and the device secret -- on the terminal client the two files of one
   directory (any backup of the home directory), in the browser any script of the origin, on a phone root or a forensic
   tool that can call the app's Keystore/Keychain key -- is stopped **only by the passcode**, guessed **offline at
-  Argon2id speed**: a 6-digit PIN is 10^6 guesses, hours. Use a passphrase on the terminal and in the browser; on a
+  Argon2id speed**: a 6-digit PIN would be 10^6 guesses, hours, which is why since 0.2.0 there is no PIN: the passcode is four random words Hearth generates (51.7 bits, Argon2id 256 MiB). On the terminal and in the browser; on a
   phone, bind the unlock to the person's presence (the two-step calls with a biometric-bound key).
 - The **failed-attempt counters, the delays and the wipe are advisory**: guards against guessing through the app's own
   screen. Since 0.1.2 they sit under a MAC keyed by the device secret (an edit without it is detected), but whoever
@@ -60,7 +60,7 @@ What it does not promise (`docs/format-v1.md` 12.4, `docs/mobile-bindings.md` "T
 |---|---|
 | `hearth-chat-format` | the CBOR envelope, padding to size buckets, message ids, credential identities, device lists, safety numbers; no crypto beyond hashing |
 | `hearth-chat-core` | a device's MLS state (key packages, groups up to 50 people, add/remove/update commits, leaving by proposal, Welcomes, messages, names, message requests, saved state), the sync engine (a `chat-changes` page in, events out; the server's membership claims checked against each commit), the account identity key, its signed device list and the trust store every member is checked against, safety numbers |
-| `hearth-chat-store` | the encrypted store on the device: a `Backend` trait (file, memory, a journal for IndexedDB), XChaCha20-Poly1305 values under blinded names, the data key wrapped by Argon2id(passcode) + a `DeviceSecret`, the lock (windows, boot session, delays, wipe), passcodes (PIN, passphrase, the 24-animal grid) with a strength estimate, an encrypted search index |
+| `hearth-chat-store` | the encrypted store on the device: a `Backend` trait (file, memory, a journal for IndexedDB), XChaCha20-Poly1305 values under blinded names, the data key wrapped by Argon2id(passcode) + a `DeviceSecret`, the lock (windows, boot session, delays, wipe), passcodes (four generated words from the EFF list, 10 animals, a strong passphrase; no PIN by default) with a strength estimate, the recovery sheet's content, an encrypted search index |
 | `hearth-chat-ffi` | the phone apps' core (UniFFI 0.33.0): `ChatClient`, `ChatStore` over a file, the `DeviceSecret` and `BootIdProvider` callbacks the apps implement; Kotlin in an `.aar` (arm64-v8a, x86_64, armeabi-v7a), Swift in an XCFramework + Swift package ([`docs/mobile-bindings.md`](docs/mobile-bindings.md)) |
 | `hearth-chat-wasm` | the browser build (wasm-bindgen): `ChatClient` and `ChatStore`, JSON in the realm's wire shapes in and out; tested in Node and headless Firefox (`tests/wasm/`) |
 | `hearth-chat-cli` | `hearth-chat`, the terminal client (a Debian package; hearth-cli's `chat` commands drive it; `hearth-chat(1)`) |
