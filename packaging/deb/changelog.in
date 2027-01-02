@@ -1,6 +1,16 @@
 hearth-chat (@VERSION@) unstable; urgency=medium
 
   * The terminal client of Hearth Chat, from hearth-chat-core's release build.
+  * 0.3.0 (the Vault model, step V1a): the chat store is locked by a device
+    key, not by four words -- nothing is typed to set up or open chat. The
+    key is 32 random bytes that `setup` keeps in the keyring through
+    secret-tool when there is one, else in device.key (mode 0600; said once
+    in a sentence). No passcode, unlock window, wrong-try delay, wipe-after-
+    tries or lock: unlock, lock, lock-settings and passcode-change print a
+    note and exit 0; the passcode options are accepted and ignored. `status`
+    says where the key is. A store of the 0.1.x/0.2.0 alpha is not migrated:
+    chat_reset_required (exit 5), `wipe-local`, `setup` again (the realm's
+    reset epoch 2). `words` stays for the Vault's enrolment.
   * 0.2.0 (one passcode, release 1: the words): the chat passcode is four
     random words Hearth generates (EFF large list, 51.7 bits), shown once at
     setup and typed back once; no PIN, 10 animals or a strong passphrase by

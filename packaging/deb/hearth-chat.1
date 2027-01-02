@@ -1,10 +1,10 @@
-.TH HEARTH-CHAT 1 "2026-12-31" "hearth-chat" "User Commands"
+.TH HEARTH-CHAT 1 "2027-01-01" "hearth-chat" "User Commands"
 .SH NAME
 hearth-chat \- the Hearth Chat client for the terminal (end-to-end encrypted)
 .SH SYNOPSIS
 .B hearth-chat
 [\fB\-\-json\fR] \fB\-\-realm\fR \fIBASE_DOMAIN\fR \fB\-\-account\fR \fIADDRESS\fR
-[\fB\-\-token\-fd\fR \fIN\fR] [\fB\-\-passcode\-fd\fR \fIN\fR | \fB\-\-passcode\-file\fR \fIFILE\fR]
+[\fB\-\-token\-fd\fR \fIN\fR]
 \fICOMMAND\fR [\fIARGS\fR]
 .br
 .B hearth-chat \-\-version
@@ -29,60 +29,53 @@ Kept per realm and account in
 .I store
 every record encrypted (MLS state, identity key, the device lists it trusts, messages, the cursor); mode 0600
 .TP
-.I device.secret
-32 random bytes mixed into the store's key; mode 0600. A copy of the store without this file opens nothing. A copy
-of the whole directory (a backup of the home directory) is stopped by the passcode alone, and the passcode can then
-be guessed offline without any delay: four random words (51.7 bits, 256 MiB of memory a guess) are out of reach.
+.I device.key
+only on a machine WITHOUT a keyring: the device key, 64 hex characters, mode 0600 (see below). With a keyring this file
+does not exist.
 .TP
 .I lock
 the advisory lock one hearth-chat at a time holds while it changes the store.
 .PP
 Nothing of it is ever sent to the server. Message text is printed on standard output as the answer to the person's
 own command and is never written to a log or an error message.
-.SH THE PASSCODE AND THE APP LOCK
-The store is encrypted under a key made from the chat passcode (Argon2id) and the device secret. Since 0.2.0 the
-passcode is \fBfour random words that Hearth makes for you\fR (51.7 bits; Argon2id with 256 MiB and 3 passes for a new
-store); they are shown once at \fBsetup\fR and typed back once. Hearth keeps them nowhere: write them down or save them
-in a password manager. By choice: exactly 10 of the 24 animals of the animal grid (the terminal lists them numbered in a
-new random order each time and the numbers are typed unechoed), or a passphrase of your own that the dictionary check
-rates strong. There is no PIN. A store made by 0.1.x (a PIN, 7 animals) still unlocks by its own kind, but chat is
-meant to be set up again: see \fBwipe\-local\fR.
+.SH THE DEVICE KEY
+Since 0.3.0 nothing is typed to open the chats on this terminal. The store is locked by a \fBdevice key\fR: 32 random
+bytes that \fBsetup\fR makes and keeps for you, in your desktop's keyring through \fBsecret-tool\fR(1) (libsecret) when
+that program is installed and a secret service is running (the entry is labelled \fIhearth-chat REALM ACCOUNT\fR, with
+the attributes \fBservice hearth-chat\fR, \fBrealm\fR and \fBaccount\fR), else in \fIdevice.key\fR beside the store
+(mode 0600). On a machine without a keyring \fBsetup\fR says so once, in one sentence: the key then sits in a file, which
+protects against little beyond file permissions (a backup of the home directory takes both the store and the key).
 .PP
-The passcode is asked at the terminal (\fI/dev/tty\fR, echo off), or read from a descriptor
-(\fB\-\-passcode\-fd\fR) or a file of mode 0600 (\fB\-\-passcode\-file\fR), as one line \fBwords:\fIFOUR WORDS\fR (any case, spaces or hyphens),
-\fBanimals:\fINAME,NAME,...\fR or \fBpassphrase:\fITEXT\fR. Never on the command line.
+Holding the key opens the store: there is no passcode, no unlock window, no wrong-try delay, no wipe-after-tries and no
+lock. A copy of the store without the key opens nothing. If the key is lost (the keyring was reset, \fIdevice.key\fR
+deleted) the chats on this terminal cannot be read: \fBwipe\-local\fR and \fBsetup\fR again (this terminal joins as a new
+device). A store from the 0.1.x / 0.2.0 alpha (locked by four words) is not migrated: it answers
+\fBchat_reset_required\fR (exit 5); \fBwipe\-local\fR and \fBsetup\fR again. The \fBVault\fR, an optional stronger
+protection with four words and a recovery sheet, is planned and is not part of this program yet.
 .PP
-\fBlock\-settings \-\-window every\-open|daily|weekly\fR: how long an unlock lasts. Within the window and the same
-boot, the store opens without the passcode: the cached unlock needs a session secret kept in the kernel's user
-keyring (\fBkeyctl show @u\fR shows a \fIhearth-chat:\fR key with the window as its timeout), never in a file, so a
-copy of the directory does not open within the window. It is a convenience against a casual user of this account,
-not a protection against root or another process of the same user on the running machine. \fBAfter a restart of the computer the passcode is always needed\fR: the
-cached unlock is bound to the kernel's boot id. \fBlock\fR ends it at once (and a running \fBserve\fR locks itself).
-Wrong passcodes: from the fifth, each next attempt waits longer (30 s up to 3 h, measured on the time since boot, so
-moving the clock forward does not end a wait); the counters are under a MAC keyed by the device secret (an edit of
-the file without it is seen as tampering and arms a 3-hour wait); \fB\-\-wipe\-after\fR \fIN\fR (off
-by default, at least 5) erases the store after N in a row. A forgotten passcode loses the messages on this device:
-the server cannot recover them and there is no recovery key yet.
+The old options \fB\-\-passcode\-fd\fR, \fB\-\-passcode\-file\fR, \fB\-\-new\-passcode\-fd\fR,
+\fB\-\-new\-passcode\-file\fR, \fB\-\-kdf\-min\fR, \fB\-\-window\fR and \fB\-\-wipe\-after\fR are accepted and ignored,
+and the commands \fBunlock\fR, \fBlock\fR, \fBlock\-settings\fR and \fBpasscode\-change\fR print a note and exit 0, so
+an older script does not break.
 .SH THE TOKEN
 The realm's API token is read from descriptor \fB\-\-token\-fd\fR \fIN\fR (hearth-cli hands it over a pipe), or
 given by a \fBtoken\fR line under \fBserve\fR. It is kept in memory only and never written anywhere.
 .SH COMMANDS
 .TP
-\fBsetup\fR [\fB\-\-label\fR \fIL\fR] [\fB\-\-join\fR] [\fB\-\-window\fR \fIW\fR] [\fB\-\-wipe\-after\fR \fIN\fR|off]
-Make this terminal a device: the passcode is set, the device registered, key packages uploaded. The account's first
-device makes its identity key and publishes the signed device list; with \fB\-\-join\fR a further device prints the
-\fBapprove\fR line to run on a device that is set up already. Setting chat up again without \fB\-\-join\fR (a new
-identity: the old devices' passcode or files are gone) removes the account's devices of the earlier setup from the
-realm, each named in a \fBremoved\-device\fR line. The unlock window defaults to every open (the passcode
-each time); \fB\-\-window daily\fR or \fBweekly\fR, or \fBlock\-settings\fR later, keeps an unlock longer.
+\fBsetup\fR [\fB\-\-label\fR \fIL\fR] [\fB\-\-join\fR]
+Make this terminal a device. It asks nothing: the device is registered (its name defaults to the host name), key packages
+are uploaded, and the device key is made and kept (keyring, else a 0600 file). The account's first device makes its
+identity key and publishes the signed device list; with \fB\-\-join\fR a further device prints the \fBapprove\fR line to
+run on a device that is set up already. Setting chat up again without \fB\-\-join\fR (a new identity) removes the
+account's devices of the earlier setup from the realm, each named in a \fBremoved\-device\fR line.
 .TP
-\fBstatus\fR | \fBunlock\fR | \fBlock\fR | \fBlock\-settings\fR | \fBpasscode\-change\fR | \fBwords\fR | \fBwipe\-local\fR
-The app lock (see above). \fBpasscode\-change\fR takes the new passcode from \fB\-\-new\-passcode\-fd\fR,
-\fB\-\-new\-passcode\-file\fR or the terminal.
-\fBwords\fR prints four new words from the core's generator with the recovery sheet's content (the QR text is
-\fBhearth\-words:v1:\fR and the words separated by hyphens); nothing is stored. \fBwipe\-local\fR erases the chats
-on this terminal without opening them (and the device secret), for when the server says chat was reset; then run
-\fBsetup\fR again.
+\fBstatus\fR | \fBwords\fR | \fBwipe\-local\fR
+\fBstatus\fR says what is on disk (the store's format, whether it is an old one to wipe), where the device key is
+(\fBkeyring\fR, \fBfile\fR or \fBmissing\fR) and, when the key opens the store, the device, address and cursor; it never
+fails for a missing key. \fBwords\fR prints four new words from the core's generator with the recovery sheet's content (the
+QR text is \fBhearth\-words:v1:\fR and the words separated by hyphens); nothing is stored; it is for the Vault's
+enrolment, not for chat setup. \fBwipe\-local\fR erases the chats on this terminal without opening them, and the device
+key (file or keyring entry), for when the server says chat was reset; then run \fBsetup\fR again.
 .TP
 \fBls\fR, \fBrequests\fR, \fBaccept\fR|\fBdecline\fR|\fBblock\fR \fIC\fR
 Conversations with unread counts; message requests (a conversation started by someone you have not chatted with)
@@ -127,7 +120,7 @@ The account's chat devices; a new one goes on the signed list (and into every co
 .B serve
 JSON lines on standard input and output for a program that keeps one device open (hearth-cli's \fBinteractive\fR and
 \fBwatch\fR): \fB{"id":1,"op":"cmd","args":["send","C"],"text":"..."}\fR, \fB{"op":"token","token":"..."}\fR,
-\fB{"op":"status"}\fR, \fB{"op":"lock"}\fR, \fB{"op":"unlock"}\fR (asks at the terminal), \fB{"op":"quit"}\fR.
+\fB{"op":"status"}\fR, \fB{"op":"quit"}\fR (\fB{"op":"lock"}\fR and \fB{"op":"unlock"}\fR answer \fB{"type":"deprecated"}\fR and change nothing).
 Every answer line carries the request's id and ends with \fB{"type":"done"}\fR or \fB{"type":"error"}\fR.
 .SH OPTIONS
 .TP
@@ -143,7 +136,7 @@ Another directory for the device's state.
 \fB\-\-ca\fR \fIFILE\fR
 Trust this CA as well (a realm with its own CA).
 .SH EXIT STATUS
-0 done; 1 failed; 2 usage; 3 locked, or a wrong passcode; 4 refused (by the other side's settings, or a trust check); 5 chat was reset by the realm (reason \fBchat_reset_required\fR: run \fBwipe\-local\fR, then \fBsetup\fR).
+0 done; 1 failed; 2 usage; 3 the device key is missing or does not open the store; 4 refused (by the other side's settings, or a trust check); 5 chat was reset by the realm (reason \fBchat_reset_required\fR: run \fBwipe\-local\fR, then \fBsetup\fR).
 .SH ENVIRONMENT
 .TP
 .B HEARTH_CHAT_NO_ALPHA_NOTICE=1

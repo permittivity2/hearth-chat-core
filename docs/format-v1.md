@@ -350,7 +350,12 @@ identity key and list, on a device that holds it). The "verified" mark of each a
 `trust`, so it is saved with the device and needs no store of its own. A platform MUST keep it in the encrypted store of section 12 and
 MUST NOT send it to the server.
 
-## 12. The store on the device (revision M1)
+## 12. The store on the device (revision M1) -- SUPERSEDED by format v3 (`format-v3.md`, hearth-chat 0.3.0)
+
+> **Historical.** Since 0.3.0 the store is locked by a device key and nothing is typed; a store described below (formats
+> v1 and v2, locked by the person's passcode and a device secret, with the unlock window, delays and wipe) is not
+> migrated: the client erases it and sets chat up again (the realm's reset epoch 2). Read `format-v3.md` for the format in
+> use; what follows explains the alpha stores and why the passcode path was removed.
 
 The project's requirement (2026-12-30): everything a client keeps -- messages, conversation state, keys, the search index,
 caches -- is encrypted **by the app itself**, in addition to whatever the device's system does. The reference is
@@ -516,6 +521,12 @@ recorded, but no client upgrades it: when the server says chat was reset, the cl
   (`generatePasscodeWords`, `normalizePasscodeWords`, `checkPasscodeWordsShape`, `isPasscodeWord`, `passcodeWordlist`,
   `recoverySheet`, `parseRecoveryQr`, `wipeLocalChatStore`); the WASM free functions of the same names; `hearth-chat
   words` and `wipe-local`. `from_animals` now takes exactly 10.
+
+## 13c. Compatibility of 0.3.0 with 0.2.0
+
+None, on purpose: a v2 store is detected (`StoreError::OldFormat`) and erased, never opened or upgraded. Nothing on the
+wire changes (the MLS profile, the envelope, the device lists, the realm's API are as in 0.2.0); only the store on the
+device and the client's setup do.
 
 ## 14. Compatibility of revision M1 with M0
 

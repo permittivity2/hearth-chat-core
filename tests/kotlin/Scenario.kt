@@ -1,7 +1,7 @@
 // The Kotlin bindings end to end on the JVM, through the relay stub (tests/relay-stub/relay.mjs) over HTTP: the same
 // scenario as the web client's (tests/wasm/scenario.mjs), plus a group of three, the restart rule, the two-step calls
-// and calls from several threads. Each device: a ChatClient over its own ChatStore file, whose DeviceSecret is a
-// Kotlin HMAC key (the Android Keystore's stand-in on a JVM) and whose BootIdProvider the test can "restart".
+// and calls from several threads. Each device: a ChatClient over its own ChatStore file (format v3), locked by a 32-byte
+// device key from generateDeviceKey() that the test keeps in memory (the Android Keystore's stand-in on a JVM).
 // Checks: the canary reaches the clients and is in none of the store files.
 //   tests/kotlin/run.sh   (builds the host library, generates the bindings, compiles this, starts the relay, runs)
 
@@ -15,8 +15,6 @@ import java.net.http.HttpResponse
 import java.security.SecureRandom
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import javax.crypto.Mac
-import javax.crypto.spec.SecretKeySpec
 
 var failures = 0
 fun check(cond: Boolean, what: String) {
@@ -37,30 +35,13 @@ class Relay(val base: String) {
     }
 }
 
-/** The Keystore's stand-in: an HMAC-SHA-256 key that stays in this object (on Android: a hardware-backed key). */
-class HmacSecret : DeviceSecret {
-    private val key = ByteArray(32).also { SecureRandom().nextBytes(it) }
-    @Volatile var calls = 0
-    override fun mix(challenge: ByteArray): ByteArray {
-        calls++
-        val m = Mac.getInstance("HmacSHA256")
-        m.init(SecretKeySpec(key, "HmacSHA256"))
-        return m.doFinal(challenge)
-    }
-}
-
-class TestBoot(@Volatile var id: String) : BootIdProvider {
-    override fun bootId(): String = id
-}
-
 fun field(json: String, name: String): String =
     Regex("\"$name\"\\s*:\\s*\"([^\"]*)\"").find(json)?.groupValues?.get(1) ?: error("no $name in the answer")
 
-class Dev(val relay: Relay, val address: String, val dir: File, val passcode: Passcode, window: UnlockWindow) {
-    val secret = HmacSecret()
-    val boot = TestBoot("boot-1")
+class Dev(val relay: Relay, val address: String, val dir: File) {
+    val deviceKey: ByteArray = generateDeviceKey()
     val path = File(dir, "$address.store").path
-    var store: ChatStore = ChatStore.open(path, secret, boot)
+    var store: ChatStore = ChatStore.open(path)
     val deviceId: String
     var client: ChatClient
     var cursor = ""
@@ -68,7 +49,8 @@ class Dev(val relay: Relay, val address: String, val dir: File, val passcode: Pa
 
     init {
         check(!store.exists(), "$address: no store before first use")
-        store.create(passcode, window, 0u)
+        check(deviceKey.size == 32, "$address: a device key is 32 random bytes")
+        store.createWithDeviceKey(deviceKey)
         deviceId = field(relay.call(address, null, "POST", "/chat/devices", """{"label":"jvm","kind":"phone"}"""), "device_id")
         client = ChatClient(address, deviceId)
         api("PUT", "/chat/identity", client.createIdentity("phone", "jvm"))
@@ -123,16 +105,14 @@ fun main(args: Array<String>) {
 
     check(selfTest() == "ok", "the library's self test (core ${coreVersion()})")
     check(alphaNotice().startsWith("Hearth Chat is alpha software."), "the alpha notice is the core's constant")
-    check(animalNames().size == 24 && passcodeRules().minPinDigits == 6u, "the passcode helpers")
+    check(animalNames().size == 24 && passcodeRules().minPinDigits == 6u && retryDelayMs(5u) == 0UL, "the passcode helpers; retryDelayMs is inert")
     check(throws<ChatException.Passcode> { checkPasscode(Passcode.Pin("12345")) } != null, "a 5-digit PIN is refused")
     check(passcodeStrength(Passcode.Pin("123456")) < passcodeStrength(Passcode.Pin("402917")), "the strength meter sees a run")
 
-    val annPass = Passcode.Words("abacus zoning hurry mango")
-    val bobPass = Passcode.Passphrase("correct horse battery staple")
-    val ann = Dev(relay, "ann@example.com", dir, annPass, UnlockWindow.EVERY_OPEN)
-    val bob = Dev(relay, "bob@example.com", dir, bobPass, UnlockWindow.DAILY)
-    val cat = Dev(relay, "cat@example.com", dir, Passcode.Words("abdomen zoom hurry mango"), UnlockWindow.WEEKLY)
-    check(ann.secret.calls >= 1 && bob.secret.calls >= 2, "the stores asked the device secret (the wrap; the cached unlock for daily)")
+    val ann = Dev(relay, "ann@example.com", dir)
+    val bob = Dev(relay, "bob@example.com", dir)
+    val cat = Dev(relay, "cat@example.com", dir)
+    check(ann.store.isOpen() && ann.store.format() == StoreKind.CURRENT, "a new store is open and current: nothing was typed")
 
     // ann starts a conversation with bob: a message request on bob's side
     ann.trust("bob@example.com", "ann@example.com")
@@ -201,25 +181,14 @@ fun main(args: Array<String>) {
     bob.sync(); ann.sync(); cat.sync()
     check(bob.read.contains("welcome back") && ann.read.contains("glad to be back") && cat.read.contains("glad to be back"), "messages flow after the re-add")
 
-    // the lock: background and back (daily: resume, same boot), a wrong passcode, the right one
-    bob.store.lock()
-    check(bob.store.isLocked() && bob.store.status().resumable, "locked; daily: a reopen on this boot may resume")
-    bob.store.resume()
-    check(!bob.store.isLocked(), "resumed without the passcode")
-    bob.store.lock()
-    val wrong = throws<ChatException.WrongPasscode> { bob.store.unlock(annPass) }
-    check(wrong != null && wrong.failed == 1u, "a wrong passcode does not open it, and counts")
-    bob.store.unlock(bobPass)
-    check(bob.store.status().failed == 0u, "the right one opens it and clears the count")
-
-    // the restart rule: the app ends, the phone restarts (a new boot id): the cached unlock is refused
+    // a wrong key does not open it (and counts nothing); the right one does, at once, after the app ends
     bob.store.saveClient(bob.client)
-    bob.store.close()
-    bob.boot.id = "boot-2"
-    bob.store = ChatStore.open(bob.path, bob.secret, bob.boot)
-    check(bob.store.isLocked() && !bob.store.status().resumable, "after a restart: locked, nothing to resume")
-    check(throws<ChatException.RestartNeedsPasscode> { bob.store.resume() } != null, "resume refused: the device restarted")
-    bob.store.unlock(bobPass)
+    bob.store.closeStore()
+    check(!bob.store.isOpen(), "closed: the keys are out of memory")
+    bob.store = ChatStore.open(bob.path)
+    check(bob.store.format() == StoreKind.CURRENT && !bob.store.isOpen(), "after a restart: a v3 store, not open yet")
+    repeat(5) { check(throws<ChatException.WrongDeviceKey> { bob.store.openWithDeviceKey(generateDeviceKey()) } != null, "a wrong device key does not open it") }
+    bob.store.openWithDeviceKey(bob.deviceKey)
     bob.client = bob.store.loadClient()!!
     check(bob.client.deviceId() == bob.deviceId, "the device came back from the encrypted store")
     ann.send(gid, "after the restart")
@@ -230,22 +199,6 @@ fun main(args: Array<String>) {
     bob.client.setVerified("ann@example.com", true)
     bob.store.saveClient(bob.client)
     check(bob.store.loadClient()!!.isVerified("ann@example.com") && bob.client.trustInfo("ann@example.com").verified, "the verified mark is kept in the client state")
-
-    // the passcode changed in three steps around two device-secret answers (a key behind a prompt), then lockHard
-    val c1 = bob.store.beginChangePasscode(bobPass, Passcode.Words("acorn zoom hurry mango"))
-    val c2 = bob.store.continueChangePasscode(bob.secret.mix(c1))
-    bob.store.finishChangePasscode(bob.secret.mix(c2))
-    bob.store.lock()
-    check(throws<ChatException.WrongPasscode> { bob.store.unlock(bobPass) } != null, "the old passcode no longer opens the store")
-    val ch = bob.store.beginUnlock(Passcode.Words("acorn zoom hurry mango"))
-    bob.store.finishUnlock(bob.secret.mix(ch))
-    bob.store.cacheUnlock(bob.secret.mix(bob.store.sessionChallenge()))
-    check(bob.store.loadClient()!!.deviceId() == bob.deviceId, "the new passcode opens it (two steps), the data kept")
-    bob.store.lock()
-    check(bob.store.status().resumable, "the unlock was cached for this boot")
-    bob.store.lockHard()
-    check(throws<ChatException.NoSession> { bob.store.resume() } != null, "lockHard: the next open needs the passcode")
-    bob.store.unlock(Passcode.Words("acorn zoom hurry mango"))
 
     // several threads at once on one client and one store (the apps' background dispatchers)
     val pool = Executors.newFixedThreadPool(6)

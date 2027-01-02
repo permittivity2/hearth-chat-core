@@ -70,7 +70,9 @@ pub enum StoreError {
     /// The store was erased (on request). Nothing is left.
     Wiped,
     /// The store is of an older format (0.1.x / 0.2.0: locked by four words): wipe it and set up again.
-    OldFormat { version: u64 },
+    OldFormat {
+        version: u64,
+    },
     /// The header or a record was changed outside the store.
     Tampered(String),
     /// A passcode that does not meet the rules (the words module, used by the Vault's enrolment).
@@ -115,6 +117,12 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 
 /// A device key: 32 random bytes the platform keeps in its secure hardware. Zeroed when dropped.
 pub struct DeviceKey(Zeroizing<[u8; 32]>);
+
+impl std::fmt::Debug for DeviceKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeviceKey(..)")
+    }
+}
 
 impl DeviceKey {
     pub fn from_bytes(b: [u8; 32]) -> Self {

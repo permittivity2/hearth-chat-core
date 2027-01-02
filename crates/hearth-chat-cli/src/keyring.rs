@@ -1,151 +1,296 @@
-//! The session secret of a cached unlock (the daily / weekly window), kept in the Linux kernel's **user keyring**
-//! (`keyctl`, through the two syscalls libc names; no new dependency): a `user` key named after the store, readable by
-//! this user's processes, with the window as its timeout, gone at the next boot (the keyring lives in kernel memory
-//! only). The store file and `device.secret` together no longer open within the window: the session secret is not in
-//! any file (format v2, docs/format-v1.md section 12.4).
+//! Where this terminal keeps its **device key** (the 32 bytes that lock the chat store, format v3).
 //!
-//! What it does not stop: another process of the same user, or root, on the RUNNING machine within the window can read
-//! the key -- the window is a convenience against a casual user, said so in the docs.
+//! 1. **The OS keyring**, through the `secret-tool` program (libsecret) when it is installed and a secret service is
+//!    running: a subprocess, no library, no new crate. The key is stored as 64 hex characters under the attributes
+//!    `service hearth-chat`, `realm <base domain>`, `account <address>` and the label `hearth-chat <realm> <account>`
+//!    (so the keyring's own viewer shows what it is).
+//! 2. **A file**, `<profile>/device.key`, mode 0600, when there is no keyring. `setup` says so once, in one sentence:
+//!    a key in a file beside the store protects against little beyond file permissions (a backup of the home directory
+//!    takes both).
 //!
-//! Where the kernel refuses the keyring (a container whose seccomp filter blocks `add_key`), the secret stays in this
-//! process's memory: the window then lasts as long as the process (`serve`), and a one-shot command asks for the
-//! passcode again.
+//! Which one a profile uses is found by looking: the file first (it exists only when the keyring was not usable at
+//! setup), then the keyring. Nothing here is ever printed or logged.
 
-use hearth_chat_store::{MemorySessionKeys, Result, SessionKeyStore};
-use zeroize::Zeroizing;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
-const KEY_SPEC_PROCESS_KEYRING: libc::c_long = -2;
-const KEY_SPEC_USER_KEYRING: libc::c_long = -4;
-const KEYCTL_LINK: libc::c_long = 8;
-const KEYCTL_UNLINK: libc::c_long = 9;
-const KEYCTL_SETPERM: libc::c_long = 5;
-const KEYCTL_SEARCH: libc::c_long = 10;
-const KEYCTL_READ: libc::c_long = 11;
-const KEYCTL_SET_TIMEOUT: libc::c_long = 15;
-const KEYCTL_INVALIDATE: libc::c_long = 21;
-// the possessor may do everything; this user may view, read, search, write and set the timeout (no link)
-const PERM: libc::c_long = 0x3f00_0000 | 0x0001_0000 | 0x0002_0000 | 0x0004_0000 | 0x0008_0000 | 0x0020_0000;
+use hearth_chat_store::DeviceKey;
 
-pub struct KernelKeyring {
-    fallback: MemorySessionKeys,
+pub type Res<T> = Result<T, String>;
+
+/// The file of the fallback, beside the store.
+pub const KEY_FILE: &str = "device.key";
+/// `secret-tool` may wait for a person to unlock the keyring: give up after this.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Where {
+    Keyring,
+    File,
 }
 
-impl KernelKeyring {
-    pub fn new() -> Self {
-        KernelKeyring { fallback: MemorySessionKeys::new() }
-    }
-}
-
-fn cstr(s: &str) -> std::ffi::CString {
-    std::ffi::CString::new(s.replace('\0', "")).expect("no NUL left")
-}
-
-fn description(name: &str) -> std::ffi::CString {
-    cstr(&format!("hearth-chat:{name}"))
-}
-
-/// The key's serial in the user keyring, if there is one.
-fn search(name: &str) -> Option<libc::c_long> {
-    let ty = cstr("user");
-    let desc = description(name);
-    // SAFETY: keyctl(KEYCTL_SEARCH, keyring, type, description, dest=0) with two NUL-terminated strings that outlive
-    // the call
-    let r = unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_SEARCH, KEY_SPEC_USER_KEYRING, ty.as_ptr(), desc.as_ptr(), 0 as libc::c_long) };
-    (r > 0).then_some(r)
-}
-
-/// The key is made in this process's own keyring first (always "possessed", so its permissions and timeout can be set
-/// whatever the login's session keyring is), then linked into the user keyring, where every process of this user finds
-/// it, and unlinked from the process keyring. A key that cannot be bounded in time is never left behind.
-fn kernel_put(name: &str, secret: &[u8; 32], ttl_ms: u64) -> bool {
-    kernel_remove(name);
-    let ty = cstr("user");
-    let desc = description(name);
-    // SAFETY: add_key(type, description, payload, plen, keyring): the payload is 32 readable bytes
-    let serial = unsafe {
-        libc::syscall(
-            libc::SYS_add_key,
-            ty.as_ptr(),
-            desc.as_ptr(),
-            secret.as_ptr() as *const libc::c_void,
-            32usize,
-            KEY_SPEC_PROCESS_KEYRING,
-        )
-    };
-    if serial <= 0 {
-        return false;
-    }
-    let secs = ttl_ms.div_ceil(1000).clamp(1, u32::MAX as u64) as libc::c_long;
-    // SAFETY: keyctl on the serial just made, integer arguments only
-    let ok = unsafe {
-        libc::syscall(libc::SYS_keyctl, KEYCTL_SET_TIMEOUT, serial, secs) == 0
-            && libc::syscall(libc::SYS_keyctl, KEYCTL_SETPERM, serial, PERM) == 0
-            && libc::syscall(libc::SYS_keyctl, KEYCTL_LINK, serial, KEY_SPEC_USER_KEYRING) == 0
-    };
-    // SAFETY: as above
-    unsafe {
-        libc::syscall(libc::SYS_keyctl, KEYCTL_UNLINK, serial, KEY_SPEC_PROCESS_KEYRING);
-        if !ok {
-            libc::syscall(libc::SYS_keyctl, KEYCTL_INVALIDATE, serial);
+impl Where {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Where::Keyring => "keyring",
+            Where::File => "file",
         }
     }
-    ok
 }
 
-fn kernel_get(name: &str) -> Option<Zeroizing<[u8; 32]>> {
-    let serial = search(name)?;
-    let mut buf = Zeroizing::new([0u8; 32]);
-    // SAFETY: keyctl(KEYCTL_READ, serial, buffer, buflen): the buffer is 32 writable bytes
-    let n = unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_READ, serial, buf.as_mut_ptr() as *mut libc::c_void, 32usize) };
-    (n == 32).then_some(buf)
+/// The one sentence `setup` says when the key goes into a file.
+pub const FILE_NOTICE: &str = "this machine has no keyring (no secret-tool, or no secret service running), so this terminal's chat key sits in a file: that protects against little beyond file permissions";
+
+pub struct KeyStore {
+    dir: PathBuf,
+    realm: String,
+    account: String,
+    tool: Option<PathBuf>,
 }
 
-fn kernel_remove(name: &str) {
-    if let Some(serial) = search(name) {
-        // SAFETY: integer arguments only
-        unsafe { libc::syscall(libc::SYS_keyctl, KEYCTL_INVALIDATE, serial) };
+/// The `secret-tool` on PATH, if any.
+pub fn find_secret_tool() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join("secret-tool")).find(|p| {
+        use std::os::unix::fs::PermissionsExt;
+        p.is_file() && std::fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<[u8; 32]> {
+    let s = s.trim();
+    if s.len() != 64 || !s.is_ascii() {
+        return None;
     }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
 }
 
-impl SessionKeyStore for KernelKeyring {
-    fn put(&self, name: &str, secret: &[u8; 32], ttl_ms: u64) -> Result<()> {
-        if kernel_put(name, secret, ttl_ms) {
-            let _ = self.fallback.remove(name);
-            return Ok(());
+struct ToolOut {
+    ok: bool,
+    stdout: Vec<u8>,
+}
+
+impl KeyStore {
+    pub fn new(dir: &Path, realm: &str, account: &str) -> Self {
+        KeyStore { dir: dir.to_path_buf(), realm: realm.into(), account: account.into(), tool: find_secret_tool() }
+    }
+    /// With an explicit `secret-tool` (or none): for the tests.
+    #[cfg(test)]
+    pub fn with_tool(dir: &Path, realm: &str, account: &str, tool: Option<PathBuf>) -> Self {
+        KeyStore { dir: dir.to_path_buf(), realm: realm.into(), account: account.into(), tool }
+    }
+
+    pub fn file(&self) -> PathBuf {
+        self.dir.join(KEY_FILE)
+    }
+
+    fn attrs(&self) -> Vec<String> {
+        ["service", "hearth-chat", "realm", &self.realm, "account", &self.account].iter().map(|s| s.to_string()).collect()
+    }
+
+    fn run_tool(&self, args: &[String], stdin: Option<&[u8]>) -> Option<ToolOut> {
+        let tool = self.tool.as_ref()?;
+        let mut child = Command::new(tool)
+            .args(args)
+            .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let pid = child.id();
+        if let (Some(data), Some(mut si)) = (stdin, child.stdin.take()) {
+            let _ = si.write_all(data);
+            // dropped: end of input
         }
-        self.fallback.put(name, secret, ttl_ms)
-    }
-    fn get(&self, name: &str) -> Result<Option<Zeroizing<[u8; 32]>>> {
-        if let Some(k) = kernel_get(name) {
-            return Ok(Some(k));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        match rx.recv_timeout(TOOL_TIMEOUT) {
+            Ok(Ok(o)) => Some(ToolOut { ok: o.status.success(), stdout: o.stdout }),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                // SAFETY: kill(2) on the child we started
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+                None
+            }
         }
-        self.fallback.get(name)
     }
-    fn remove(&self, name: &str) -> Result<()> {
-        kernel_remove(name);
-        self.fallback.remove(name)
+
+    fn keyring_get(&self) -> Option<[u8; 32]> {
+        let mut args = vec!["lookup".to_string()];
+        args.extend(self.attrs());
+        let o = self.run_tool(&args, None)?;
+        if !o.ok {
+            return None;
+        }
+        unhex(std::str::from_utf8(&o.stdout).ok()?)
+    }
+
+    fn keyring_put(&self, key: &[u8; 32]) -> bool {
+        let mut args = vec!["store".to_string(), format!("--label=hearth-chat {} {}", self.realm, self.account)];
+        args.extend(self.attrs());
+        let h = hex(key);
+        matches!(self.run_tool(&args, Some(h.as_bytes())), Some(o) if o.ok) && self.keyring_get().as_ref() == Some(key)
+    }
+
+    fn keyring_clear(&self) {
+        let mut args = vec!["clear".to_string()];
+        args.extend(self.attrs());
+        let _ = self.run_tool(&args, None);
+    }
+
+    fn file_get(&self) -> Res<Option<[u8; 32]>> {
+        let p = self.file();
+        if !p.exists() {
+            return Ok(None);
+        }
+        crate::tty::private_file(&p)?;
+        let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        unhex(&t).map(Some).ok_or_else(|| format!("{} is not a device key (64 hex characters)", p.display()))
+    }
+
+    fn file_put(&self, key: &[u8; 32]) -> Res<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let p = self.file();
+        let mut f =
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        f.write_all(format!("{}\n", hex(key)).as_bytes()).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", p.display()))
+    }
+
+    /// The device key of this profile, and where it is kept; `None` when there is none (no file, nothing in the keyring).
+    pub fn fetch(&self) -> Res<Option<(DeviceKey, Where)>> {
+        if let Some(k) = self.file_get()? {
+            return Ok(Some((DeviceKey::from_bytes(k), Where::File)));
+        }
+        Ok(self.keyring_get().map(|k| (DeviceKey::from_bytes(k), Where::Keyring)))
+    }
+
+    /// Make a key and keep it: in the keyring when that works (stored and read back), else in the 0600 file. Answers
+    /// where it went.
+    pub fn create(&self) -> Res<(DeviceKey, Where)> {
+        let key = hearth_chat_store::generate_device_key().map_err(|e| e.to_string())?;
+        if self.tool.is_some() && self.keyring_put(key.as_bytes()) {
+            return Ok((key, Where::Keyring));
+        }
+        self.file_put(key.as_bytes())?;
+        Ok((key, Where::File))
+    }
+
+    /// Delete the key wherever it is (a wipe).
+    pub fn forget(&self) -> Res<()> {
+        match std::fs::remove_file(self.file()) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", self.file().display())),
+        }
+        self.keyring_clear();
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("hcc-kr-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// A `secret-tool` of shell: `store` keeps stdin in a file named after the attributes, `lookup` prints it, `clear` removes it.
+    fn fake_tool(dir: &Path, broken: bool) -> PathBuf {
+        let p = dir.join("secret-tool");
+        let body = if broken {
+            "#!/bin/sh\necho 'Cannot autolaunch D-Bus without X11 $DISPLAY' >&2\nexit 1\n".to_string()
+        } else {
+            format!(
+                "#!/bin/sh\nD={d}/vault\nmkdir -p \"$D\"\ncmd=$1; shift\nif [ \"$cmd\" = store ]; then shift; fi\n# the attribute values, joined\nK=$(echo \"$*\" | tr ' /' '__')\ncase $cmd in\n store) cat > \"$D/$K\" ;;\n lookup) [ -f \"$D/$K\" ] && cat \"$D/$K\" || exit 1 ;;\n clear) rm -f \"$D/$K\" ;;\nesac\n",
+                d = dir.display()
+            )
+        };
+        std::fs::write(&p, body).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
 
     #[test]
-    fn a_secret_kept_by_one_keeper_is_read_by_another_and_removed() {
-        let name = format!("test/{}/{}", std::process::id(), crate::state::now_ms());
-        let a = KernelKeyring::new();
-        a.put(&name, &[5; 32], 60_000).unwrap();
-        // another keeper (as another process of this user would): the kernel's, when the box allows the keyring
-        let b = KernelKeyring::new();
-        if kernel_get(&name).is_some() {
-            assert_eq!(*b.get(&name).unwrap().unwrap(), [5; 32]);
-        } else {
-            eprintln!("no kernel keyring here: the in-memory fallback is used");
-            assert_eq!(*a.get(&name).unwrap().unwrap(), [5; 32]);
-        }
-        a.remove(&name).unwrap();
-        assert!(b.get(&name).unwrap().is_none());
-        assert!(a.get(&name).unwrap().is_none());
+    fn a_keyring_is_used_when_secret_tool_works_and_no_file_is_made() {
+        let d = tmp("ring");
+        let tool = fake_tool(&d, false);
+        let ks = KeyStore::with_tool(&d, "example.com", "ann@example.com", Some(tool));
+        assert!(ks.fetch().unwrap().is_none());
+        let (k, w) = ks.create().unwrap();
+        assert_eq!(w, Where::Keyring);
+        assert!(!ks.file().exists(), "no file when the keyring took it");
+        let (k2, w2) = ks.fetch().unwrap().unwrap();
+        assert_eq!((w2, k2.as_bytes()), (Where::Keyring, k.as_bytes()));
+        // another account has its own entry
+        let other = KeyStore::with_tool(&d, "example.com", "bob@example.com", ks.tool.clone());
+        assert!(other.fetch().unwrap().is_none());
+        ks.forget().unwrap();
+        assert!(ks.fetch().unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_secret_tool_means_a_0600_file() {
+        let d = tmp("nofile");
+        let ks = KeyStore::with_tool(&d, "example.com", "ann@example.com", None);
+        let (k, w) = ks.create().unwrap();
+        assert_eq!(w, Where::File);
+        let mode = std::fs::metadata(ks.file()).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let (k2, w2) = ks.fetch().unwrap().unwrap();
+        assert_eq!((w2, k2.as_bytes()), (Where::File, k.as_bytes()));
+        // a file that others can read is refused, not used
+        std::fs::set_permissions(ks.file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(ks.fetch().unwrap_err().contains("can be read by others"));
+        ks.forget().unwrap();
+        assert!(!ks.file().exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_secret_tool_with_no_service_falls_back_to_the_file() {
+        let d = tmp("broken");
+        let tool = fake_tool(&d, true);
+        let ks = KeyStore::with_tool(&d, "example.com", "ann@example.com", Some(tool));
+        assert!(ks.fetch().unwrap().is_none(), "a failing lookup is 'nothing there'");
+        let (_, w) = ks.create().unwrap();
+        assert_eq!(w, Where::File);
+        assert!(ks.file().exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_garbled_key_file_is_an_error_not_a_new_key() {
+        let d = tmp("garbled");
+        let ks = KeyStore::with_tool(&d, "example.com", "ann@example.com", None);
+        std::fs::write(ks.file(), "not a key\n").unwrap();
+        std::fs::set_permissions(ks.file(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(ks.fetch().unwrap_err().contains("not a device key"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let k = [0xab; 32];
+        assert_eq!(unhex(&hex(&k)), Some(k));
+        assert_eq!(unhex("zz"), None);
+        assert_eq!(unhex(&"0".repeat(63)), None);
     }
 }

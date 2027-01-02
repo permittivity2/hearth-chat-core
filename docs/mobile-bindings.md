@@ -3,8 +3,7 @@
 `crates/hearth-chat-ffi` is the core and its encrypted store for Hearth for Android and Hearth for iOS, through
 [UniFFI](https://github.com/mozilla/uniffi-rs) 0.33.0 (proc-macro style, pinned exactly). It mirrors the browser's
 surface (`crates/hearth-chat-wasm`), so an app drives it the way the web client's engine does
-(`contrib/chat-web/src/engine.js` in the hearth repo: the sync loop, ingest, requests, groups, verified marks, the
-passcode flows) -- with typed answers where the browser has JSON.
+(`contrib/chat-web/src/engine.js` in the hearth repo: the sync loop, ingest, requests, groups, verified marks) -- with typed answers where the browser has JSON.
 
 | | Android | iOS |
 |---|---|---|
@@ -21,18 +20,16 @@ own HTTP stack, sign-in and token refresh; the core never opens a connection (`d
 ## The API
 
 Free functions: `coreVersion()`, `selfTest()` ("ok"), `alphaNotice()` / `alphaLink()` (the banner's words, verbatim,
-the same constant as the web client's), `passcodeRules()` (the strict rule: no PIN, 4 words, 256 MiB), `generatePasscodeWords()` (**the one function that makes a passcode's words; a client never invents its own**), `normalizePasscodeWords(text)`, `checkPasscodeWordsShape(text)`, `isPasscodeWord(w)`, `passcodeWordlist()`, `recoverySheet(words, address, date)` (title, words, wordsLine, qrPayload = `hearth-words:v1:` + words joined by hyphens, warning, madeOn: draw and print it, never store it), `parseRecoveryQr(payload)`, `wipeLocalChatStore(path)` (erase an old store without opening it when the server says chat was reset), `animalNames()` (the 24, fixed order), `checkPasscode(p)`
-(bits, or `Passcode` error), `passcodeStrength(p)` (bits, never fails), `retryDelayMs(failed)`,
-`softwareDeviceSecret(bytes)` (tests only).
+the same constant as the web client's), **`generateDeviceKey()`** (32 random bytes from the operating system's CSPRNG: the app keeps them in its secure hardware and hands them back at every open), `passcodeRules()` (the strict rule: no PIN, 4 words, 256 MiB; kept for the Vault's enrolment), `generatePasscodeWords()` (**the one function that makes a passcode's words; a client never invents its own**), `normalizePasscodeWords(text)`, `checkPasscodeWordsShape(text)`, `isPasscodeWord(w)`, `passcodeWordlist()`, `recoverySheet(words, address, date)` (title, words, wordsLine, qrPayload = `hearth-words:v1:` + words joined by hyphens, warning, madeOn: draw and print it, never store it), `parseRecoveryQr(payload)`, `wipeLocalChatStore(path)` (erase an old store without opening it when the server says chat was reset or the store is `StoreKind.Old`), `animalNames()` (the 24, fixed order), `checkPasscode(p)`
+(bits, or `Passcode` error), `passcodeStrength(p)` (bits, never fails), `retryDelayMs(failed)` (**deprecated, always 0**).
 
-**`ChatStore`** -- the encrypted store of one account's chat on this device, one file:
-`open(path, secret: DeviceSecret, boot: BootIdProvider)`, `exists`, `isLocked`, `status` (`LockStatus`: exists, locked,
-kind, window, wipeAfter, failed, retryInMs, resumable); first use `create(passcode, window, wipeAfter)` or
-`beginCreate`/`finishCreate`; the lock `unlock(passcode)` or `beginUnlock`/`finishUnlock` (+ `sessionChallenge`/
-`cacheUnlock` for daily/weekly), `resume()` or `resumeChallenge`/`finishResume`, `lock()`, `lockHard()`,
-`setPolicy(window, wipeAfter)`, `changePasscode(old, new)` or `beginChangePasscode`/`continueChangePasscode`/
-`finishChangePasscode`, `erase()`; records `put/get/delete/keys(ns, ...)`, `index(doc, text)`, `search(query)`,
-`flush()`, `saveClient(client)` (puts and flushes), `loadClient()`.
+**`ChatStore`** -- the encrypted store of one account's chat on this device, one file, locked by a **device key**
+(format v3, 0.3.0: `docs/format-v3.md`): `open(path)` (nothing is decrypted yet), `format()` -> `StoreKind` (`Absent` |
+`Current` | `Old`), `exists()`, `isOldFormat()`, `isOpen()`; first use `createWithDeviceKey(key)`; every later open
+`openWithDeviceKey(key)` (`WrongDeviceKey` for another key: nothing is counted or erased; `OldFormat(version)` for a
+words-locked alpha store: `wipeLocalChatStore(path)` and set up again); `closeStore()` (zero the keys in memory), `generation()`, `erase()`; records
+`put/get/delete/keys(ns, ...)`, `index(doc, text)`, `search(query)`, `flush()`, `saveClient(client)` (puts and
+flushes), `loadClient()`. **Nothing is typed, and there is no lock in the core.**
 
 **`ChatClient`** -- one device: `ChatClient(address, deviceId)` / `ChatClient.restore(state)`, `save`, `deviceId`,
 `address`, `signatureKey`; identity `createIdentity(kind, label)` -> `chat-identity-set` body, `approveDevice`,
@@ -45,9 +42,8 @@ bodyJson)`; `ingest(pageJson)` -> `IngestResult(events, errors, listsNeeded, cur
 `checkGroup`, `conversations` -> `[Conversation]`, `requests`, `accept`, `forget`; trust `setVerified`,
 `isVerified`, `trustInfo` -> `TrustInfo`, `safetyNumber`.
 
-**0.1.2 (after the fable-1 review), additive except one shape:** `ChatStore.setSessionKeys(SessionKeys)`,
-`setRollbackFloor(RollbackFloor)`, `counterChallenge()` / `setCounterKey(mixed)`, `LockStatus.countersVerified` and
-`.generation`; `ChatClient.pendingReplacements()` -> `[PendingReplacementInfo]`, `confirmReplace(groupId)` ->
+**0.1.2 (after the fable-1 review), additive except one shape** (its store items `setSessionKeys`, `setRollbackFloor`,
+`counterChallenge`/`setCounterKey`, `LockStatus` are gone in 0.3.0): `ChatClient.pendingReplacements()` -> `[PendingReplacementInfo]`, `confirmReplace(groupId)` ->
 `ChatEvent`, `declineReplace(groupId)`; `ChatEvent.Joined.replaced: ReplacedState?` (`previousEpoch`,
 `previousMembers`, `needsConfirmation`) -- **Swift: a positional pattern on `.joined` needs a seventh element**
 (`case let .joined(g, _, _, _, _, _, replaced)`); Kotlin's `is ChatEvent.Joined` code is unchanged. Behaviour:
@@ -55,8 +51,7 @@ bodyJson)`; `ingest(pageJson)` -> `IngestResult(events, errors, listsNeeded, cur
 was taken in by `trustIdentity` within the last two minutes -- fetch them, then call it, from a button, never a timer;
 `staleOwnDevices` throws without this account's own list (and on a device without the identity key); `ingest` refuses
 a page whose bodies exceed 4 MiB; a daily/weekly window lasts only as long as the app's process unless the app gives
-`setSessionKeys` (below); the store file is format v2 (a 0.1.1 store is upgraded at its first unlock, asking the
-passcode once).
+`setSessionKeys`. (Both of those store facts are history: see 0.3.0 below.)
 
 **What the app must do with `Joined.replaced`:** `needsConfirmation == false`: this device had left or been removed and
 is back (show "added back"). `needsConfirmation == true`: NOTHING changed yet -- a device removed and re-added while
@@ -67,27 +62,45 @@ client after) or `declineReplace` (keep yours). Until then the conversation keep
 
 `ChatEvent`: `Joined`, `Message` (id, ts, kind text|reply|reaction|edit|delete|group-meta|unknown, text, to, emoji,
 name, sender), `Commit` (added, removed, removedMe, problems), `Proposal`, `Ignored`. Errors: `ChatException` (Kotlin)
-/ `ChatError` (Swift): `Invalid`, `Core`, `IdentityChanged`, `UnknownConversation`, `Locked`, `WrongPasscode(failed,
-retryInMs, wipeIn)`, `TooSoon(retryInMs)`, `Wiped`, `RestartNeedsPasscode`, `WindowExpired`, `NoSession`, `Passcode`,
-`StoreExists`, `StoreMissing`, `Storage`, `Platform`, `Sequence`, `Internal`.
+/ `ChatError` (Swift): `Invalid`, `Core`, `IdentityChanged`, `UnknownConversation`, `Wiped`, **`WrongDeviceKey`**,
+**`OldFormat(version)`**, `Passcode` (the words' rule, for the Vault), `StoreExists`, `StoreMissing`, `Storage`,
+`Platform` (a device key that is not 32 bytes), `Sequence`, `Internal`; and, **deprecated and never produced since 0.3.0**
+(kept so an exhaustive `when`/`switch` still compiles; drop the arms): `Locked`, `WrongPasscode(failed, retryInMs,
+wipeIn)`, `TooSoon(retryInMs)`, `RestartNeedsPasscode`, `WindowExpired`, `NoSession`.
+
+**0.3.0 (the Vault model, store format v3) -- what an app changes:** `ChatStore.open(path)` takes no secret and no boot
+id; `DeviceSecret`, `BootIdProvider`, `SessionKeys`, `RollbackFloor`, `softwareDeviceSecret`, `UnlockWindow`,
+`LockStatus` and every lock call (`create`, `unlock`, `begin*/finish*`, `resume*`, `lock`, `lockHard`, `setPolicy`,
+`changePasscode`, `status`, `setSessionKeys`, `setRollbackFloor`, `counterChallenge`, `setCounterKey`) are **removed**;
+`PasscodeRules.freeAttempts` and `.minWipeAfter` are kept and always 0; `retryDelayMs` is kept and always 0. An app
+generates a device key once (`generateDeviceKey()`), keeps it in the Keystore/Keychain and passes it to
+`createWithDeviceKey` / `openWithDeviceKey`. The app's own Entry Code gates the app; the core has no lock.
 
 ### Kotlin
 
 ```kotlin
 import com.silverliningsllc.hearth.chat.core.*
 
-// first use (on Dispatchers.Default: Argon2id runs here)
-val store = ChatStore.open(File(context.noBackupFilesDir, "chat-$realm.store").path, KeystoreSecret(alias), AndroidBootId(context))
-if (!store.exists()) store.create(Passcode.Pin(digits), UnlockWindow.EVERY_OPEN, 0u)
+// first use: a device key the app keeps in the Keystore (wrapped by a hardware key), nothing typed
+val store = ChatStore.open(File(context.noBackupFilesDir, "chat-$realm.store").path)
+when (store.format()) {
+    StoreKind.OLD -> { wipeLocalChatStore(path); /* and keep going as a first use: the server's reset epoch says the same */ }
+    else -> {}
+}
+if (!store.exists()) {
+    val key = generateDeviceKey()                     // 32 random bytes: wrap them with a Keystore key and keep them
+    keystore.keep(alias, key)
+    store.createWithDeviceKey(key)
+} else {
+    store.openWithDeviceKey(keystore.load(alias))     // WrongDeviceKey: the key was lost; wipe and set up again
+}
 val deviceId = api.addDevice(label = "Pixel 9", kind = "phone")            // chat-device-add: your HTTP
 var client = ChatClient(address, deviceId)
 api.put("/chat/identity", client.createIdentity("phone", "Pixel 9"))      // bodies go as they are
 api.post("/chat/keypackages", client.keyPackagesBody(30u))
 store.saveClient(client)
 
-// every open
-try { store.resume() } catch (e: ChatException) { /* RestartNeedsPasscode, WindowExpired, NoSession: show the lock */ }
-try { store.unlock(Passcode.Animals(picks)) } catch (e: ChatException.WrongPasscode) { showDelay(e.retryInMs) }
+// every open: the same openWithDeviceKey (above), then
 client = store.loadClient()!!
 
 // the sync loop (chat-changes, or a WebSocket frame's items)
@@ -113,14 +126,17 @@ api.post("/chat/conversations/$gid/messages", m.bodyJson)   // 409: sync, then s
 ```swift
 import HearthChat
 
-let store = try ChatStore.open(path: storeURL.path, secret: EnclaveSecret(service: "hearth-chat"), boot: AppleBootId())
-if try !store.exists() { try store.create(passcode: .words(text: words), window: .daily, wipeAfter: 0) // words from generatePasscodeWords() }
+let store = try ChatStore.open(path: storeURL.path)
+if try !store.exists() {
+    let key = try generateDeviceKey()             // 32 random bytes: keep them in the Keychain (ThisDeviceOnly)
+    try keychain.keep(service: "hearth-chat", key)
+    try store.createWithDeviceKey(deviceKey: key)
+} else {
+    try store.openWithDeviceKey(deviceKey: try keychain.load(service: "hearth-chat"))
+}
 var client = try ChatClient(address: address, deviceId: deviceId)
 try await api.put("/chat/identity", client.createIdentity(kind: "phone", label: "iPhone"))
 try store.saveClient(client: client)
-
-do { try store.resume() } catch ChatError.RestartNeedsPasscode { showLock() }
-do { try store.unlock(passcode: .words(text: typedWords)) } catch ChatError.WrongPasscode(let failed, let retryInMs, _) { ... }
 
 let r = try client.ingest(pageJson: page)
 for e in r.events { if case let .message(groupId, _, sender, id, ts, kind, text, to, emoji, name) = e { ... } }
@@ -153,8 +169,7 @@ withholding the list that approved it): fetch, then remove, from a button that s
 ## Threading
 
 Every object is thread-safe (a mutex inside) and **every call blocks**. Call from a background thread: Kotlin
-`withContext(Dispatchers.Default)` (unlock, create, change passcode: Argon2id, about 0.4 s at the 0.2.0 default of 256 MiB on a 2025
-phone) or `Dispatchers.IO`; Swift a detached task or an actor of the app's own. Calls on one object are serialised by
+`withContext(Dispatchers.Default)` or `Dispatchers.IO` (opening a store reads and checks the whole file); Swift a detached task or an actor of the app's own. Calls on one object are serialised by
 its lock; two objects (store and client) may be used from two threads. UniFFI's async mode was not used: every call is
 CPU-bound or short, the store's lock already serialises, and a blocking API keeps the binding free of an async runtime
 (tested: twelve calls from six threads on one client and one store, in both the JVM and the simulator tests).
@@ -168,94 +183,27 @@ address, no key. Rust's default panic hook writes the panic's location to stderr
 Kotlin `data class`es print their fields in `toString()` (a `ChatEvent.Message` prints its text): **never log an
 event or a record**; the Rust `Debug` of events and passcodes prints no text.
 
-## The DeviceSecret contract
+## The device key: what it protects, and what the apps must do (0.3.0)
 
-`interface DeviceSecret { fun mix(challenge: ByteArray): ByteArray }` -- `mix` answers HMAC-SHA-256 of the 32-byte
-challenge under a key that never leaves the device's keystore: the same challenge gives the same 32 bytes on the same
-install for as long as the store lives, nothing useful anywhere else. It answers without asking the person (no
-biometric prompt) -- an app that wants the key behind a prompt uses the two-step calls (`beginUnlock` -> prompt ->
-`mix` -> `finishUnlock`, and `sessionChallenge`/`cacheUnlock` for a daily/weekly window). Losing the key (the app
-reinstalled, the keystore reset, a backup restored onto another phone) makes the store unreadable: that is the point.
-Throw `PlatformException.Failed(reason)` / `PlatformError.Failed(reason:)` when the keystore fails; the store answers
-`Platform` and changes nothing.
-
-**Android** (reference; not yet run on a phone): an HMAC-SHA-256 key in the Android Keystore, StrongBox when the phone
-has it, no user authentication by default.
-
-```kotlin
-class KeystoreSecret(private val alias: String) : DeviceSecret {
-    private fun key(): SecretKey {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        (ks.getKey(alias, null) as? SecretKey)?.let { return it }
-        fun spec(strongBox: Boolean) = KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN)
-            .setIsStrongBoxBacked(strongBox).setUserAuthenticationRequired(false).build()
-        val g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore")
-        return try { g.init(spec(true)); g.generateKey() }
-               catch (e: StrongBoxUnavailableException) { g.init(spec(false)); g.generateKey() }
-    }
-    override fun mix(challenge: ByteArray): ByteArray = try {
-        Mac.getInstance("HmacSHA256").run { init(key()); doFinal(challenge) }
-    } catch (e: Exception) { throw PlatformException.Failed("the Android Keystore: ${e.javaClass.simpleName}") }
-}
-```
-The store file goes in `context.noBackupFilesDir` (never in Auto Backup: a restored copy without the key is useless
-anyway, but the ciphertext stays on the phone). `erase()` deletes the file; the app deletes the Keystore alias too.
-
-**iOS** (reference; not yet run on a phone): the choice is **an encrypted random secret protected by a Secure Enclave
-key** -- the Secure Enclave does P-256 only, never HMAC, so: 32 random bytes, encrypted to a Secure Enclave P-256 key
-(`SecKeyCreateEncryptedData`, `.eciesEncryptionCofactorVariableIVX963SHA256AESGCM`), kept as a Keychain item with
-`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`; `mix` decrypts it with the enclave key (which never leaves the
-enclave), computes `HMAC<SHA256>` with CryptoKit, and overwrites the plain bytes. The enclave key is made with
-`kSecAttrTokenIDSecureEnclave`, `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, `.privateKeyUsage` and no user-presence
-flag by default. Where there is no enclave (the simulator) the same item holds the 32 bytes unencrypted, still
-`WhenUnlockedThisDeviceOnly`, and the app says so in its security facts. A plain Keychain-stored HMAC key would also
-work; the enclave wrapping means a copy of the Keychain (an unlocked-device forensic image) still cannot answer.
-
-```swift
-final class EnclaveSecret: DeviceSecret, @unchecked Sendable {
-    func mix(challenge: Data) throws -> Data {
-        var secret = try loadOrCreateSecret()           // SecKeyCreateDecryptedData with the enclave key
-        defer { secret.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
-        return Data(HMAC<SHA256>.authenticationCode(for: challenge, using: SymmetricKey(data: secret)))
-    }
-}
-```
-The store file goes in Application Support with `isExcludedFromBackup` and `FileProtectionType.complete`.
-
-## The lock: what it protects, and what the apps must add (0.1.2)
-
-Said plainly (docs/format-v1.md 12.4): a copy of the store **without** the device secret is useless; whoever can call
-the app's Keystore/Keychain key **and** read the file (root, a forensic tool on an unlocked phone) is stopped by the
-passcode alone, guessed offline at Argon2id speed -- a 6-digit PIN in hours. The wrong-passcode counters, delays and
-the wipe guard the app's own screen only; since 0.1.2 they are under a MAC keyed by the device secret (an edit by
-someone without the key is detected and arms a 3-hour delay) and the delays run on the monotonic clock
-(`CLOCK_BOOTTIME` / `CLOCK_MONOTONIC`, read by the library itself), so a clock moved forward does not end one.
+Said plainly (docs/format-v3.md section 1): a copy of the store **without** the device key (a cloud backup of the files,
+a copied disk) is useless; whoever can call the app's Keystore/Keychain key **and** read the file (root, a forensic tool on
+an unlocked phone) can read the chats. There is nothing to guess and no counter to keep: the key is the lock.
 
 What the apps should do:
-- **Presence for the unlock path (recommended):** a second Keystore key with `setUserAuthenticationRequired(true)` /
-  a Secure Enclave key with `.userPresence`, used through the two-step calls (`beginUnlock` -> biometric prompt ->
-  `mix` -> `finishUnlock`). The counter challenge is asked without a prompt: give the store a `DeviceSecret` that
-  answers it, or call `setCounterKey(mix(counterChallenge()))` once after `open` if every `mix` needs the person.
-- **`SessionKeys`** for the daily/weekly window: `put(name, secret, ttlMs)`, `get(name)`, `remove(name)` -- keep the
-  32 bytes in a per-boot place outside the store file: Android an entry encrypted under a Keystore key with
-  `setUnlockedDeviceRequired(true)`, stored with the current boot id and answered only while it matches and within
-  `ttlMs`; iOS a Keychain item `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` holding the boot session id beside the
-  secret. Without it the window lasts as long as the app's process (the safe default).
-- **`RollbackFloor`** (optional): `floor()` / `setFloor(generation)` kept in the Keychain / a Keystore-encrypted
-  preference; a store file older than the floor (a restored backup) is refused as tampered with (`Storage`).
-- Offer the four generated words (the default); 10 animals or a strong passphrase only by choice; never a PIN (the strict rule refuses it).
-
-## The BootIdProvider contract
-
-`bootId()` answers a string that stays the same while the device is up and changes at every restart. A cached unlock
-(daily/weekly) is bound to it in the key derivation, so **the first open after a restart always asks for the
-passcode** (the project's rule). An answer that changes when it should not only asks for the passcode once more (the safe
-direction); one that stays across a restart would break the rule, so prefer a counter.
-
-- Android: `"bc:" + Settings.Global.getInt(resolver, Settings.Global.BOOT_COUNT)` (API 24+); where that fails,
-  `"bt:" + (System.currentTimeMillis() - SystemClock.elapsedRealtime()) / 60_000` (the boot time to the minute: a clock
-  change moves it, which only asks for the passcode again).
-- iOS: `"bs:" + sysctlbyname("kern.bootsessionuuid")`; where that fails, `"bt:" + kern.boottime.tv_sec`.
+- **Make the key once** with `generateDeviceKey()` and keep it where the platform keeps secrets: Android, 32 bytes wrapped
+  by a Keystore AES-GCM key (StrongBox where present, `setUnlockedDeviceRequired(true)` if the Entry Code gate is not
+  enough), stored in `noBackupFilesDir` or an encrypted preference; iOS, a Keychain item
+  `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (not synced, not in a backup). Keep it out of cloud backup: a restored
+  phone then has a store it cannot open, and sets chat up again as a NEW device (a re-installed device always joins as a
+  new device).
+- **Where the file goes:** Android `noBackupFilesDir`; iOS Application Support with `isExcludedFromBackup` and
+  `FileProtectionType.complete`.
+- **Pass it as bytes** to `createWithDeviceKey` / `openWithDeviceKey`; zero your copy after. The library never stores or
+  logs it.
+- **`WrongDeviceKey`** means the keystore lost or replaced the key: offer "set chat up again" (wipe the store, remove the
+  device from the account, make a new key). **`OldFormat`** means the words-locked alpha store: wipe and set up again.
+- **The Entry Code is yours, not the core's.** The core has no lock, no unlock window and no wrong-try ladder; the app's
+  own gate (step V1b) sits in front of opening the store.
 
 ## How the apps pin a version
 
@@ -321,8 +269,7 @@ load.
 Proven: the Rust surface (`cargo test -p hearth-chat-ffi`); the Kotlin bindings on the JVM over the host library and
 the Swift bindings on iOS simulators 18.6, 26.5 and 27.3, each through the relay stub: identities, a message request
 and its acceptance, messages both ways, a reply, a name, safety numbers, a group of three, a leave committed by a member
-and the re-add, the lock (resume on the same boot, a wrong passcode counted, the right one), the restart rule (a new
-boot id refuses the cached unlock), verified marks kept, the three-step passcode change and the two-step unlock,
-`lockHard`, calls from several threads, typed errors, the canary on the clients and in none of the store files, and
+and the re-add, the store opened with its device key (a wrong key refused without a count), verified marks kept, calls
+from several threads, typed errors, the canary on the clients and in none of the store files, and
 `erase`. Not proven: a real phone (the Keystore/StrongBox and Secure Enclave implementations above are references, not
 run), a real relay (only the stub), the `.aar` inside a Gradle build of the app (the app agent's step).

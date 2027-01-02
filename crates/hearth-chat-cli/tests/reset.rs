@@ -117,18 +117,18 @@ impl Env {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("token"), "test-token").unwrap();
-        std::fs::write(dir.join("pass"), "words:abacus zoning hurry mango\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.join("pass"), std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+        // an empty PATH directory: no secret-tool, so the key goes to a 0600 file and a test never touches a real keyring
+        std::fs::create_dir_all(dir.join("nopath")).unwrap();
         Env { dir, port }
     }
     fn run(&self, args: &[&str]) -> (i32, String) {
+        self.run_with_path(&self.dir.join("nopath"), args)
+    }
+    fn run_with_path(&self, path: &std::path::Path, args: &[&str]) -> (i32, String) {
         let tok = std::fs::File::open(self.dir.join("token")).unwrap();
         let mut c = Command::new(env!("CARGO_BIN_EXE_hearth-chat"));
         c.env("HEARTH_CHAT_NO_ALPHA_NOTICE", "1")
+            .env("PATH", path)
             .args([
                 "--json",
                 "--api",
@@ -141,9 +141,6 @@ impl Env {
             .arg("--data-dir")
             .arg(self.dir.join("data"))
             .args(["--token-fd", "3"])
-            .arg("--passcode-file")
-            .arg(self.dir.join("pass"))
-            .arg("--kdf-min")
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -263,14 +260,127 @@ fn a_greater_epoch_a_missing_own_identity_and_an_alpha_store_all_ask_for_a_reset
     let (code, out) = e.run(&["devices"]);
     assert_eq!(code, 5, "{out}");
     assert!(dir.join("store").exists());
-    // the wrapper then runs wipe-local: the store, the device secret and the epoch go
+    // the wrapper then runs wipe-local: the store, the device key and the epoch go
     let (code, out) = e.run(&["wipe-local"]);
     assert_eq!(code, 0, "{out}");
-    assert!(!dir.join("store").exists() && !dir.join("device.secret").exists());
+    assert!(!dir.join("store").exists() && !dir.join("device.key").exists() && !dir.join("reset_epoch").exists());
     // and setup works again with the current epoch
     *r.epoch.lock().unwrap() = 3;
     let (code, out) = setup_out(&e);
     assert_eq!(code, 0, "{out}");
     assert_eq!(std::fs::read_to_string(profile(&e).join("reset_epoch")).unwrap().trim(), "3");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+// ---- 0.3.0: the device key, nothing typed ---------------------------------------------------------------------------
+
+/// A shell `secret-tool`: `store` keeps stdin under the attribute values, `lookup` prints it, `clear` removes it.
+fn fake_secret_tool(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    let v = dir.join("vault");
+    let body = format!(
+        "#!/bin/sh\nPATH=/usr/bin:/bin\nD={}\nmkdir -p \"$D\"\ncmd=$1; shift\nif [ \"$cmd\" = store ]; then shift; fi\nK=$(echo \"$*\" | tr ' /' '__')\ncase $cmd in\n store) cat > \"$D/$K\" ;;\n lookup) [ -f \"$D/$K\" ] && cat \"$D/$K\" || exit 1 ;;\n clear) rm -f \"$D/$K\" ;;\nesac\n",
+        v.display()
+    );
+    std::fs::write(dir.join("secret-tool"), body).unwrap();
+    std::fs::set_permissions(dir.join("secret-tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn setup_asks_nothing_and_a_machine_without_a_keyring_gets_a_0600_key_file_and_one_sentence() {
+    let r = relay();
+    let e = Env::new("nokeyring", r.port);
+    // no terminal, no passcode option, nothing on standard input: setup still works
+    let (code, out) = e.run(&["setup", "--label", "laptop"]);
+    assert_eq!(code, 0, "{out}");
+    let dir = profile(&e);
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(dir.join("device.key")).unwrap().permissions().mode() & 0o777, 0o600);
+    assert_eq!(std::fs::metadata(dir.join("store")).unwrap().permissions().mode() & 0o777, 0o600);
+    // one plain sentence about the missing keyring, said once, and the event says where the key is
+    assert_eq!(out.matches("no keyring").count(), 1, "{out}");
+    assert!(out.contains("protects against little beyond file permissions"), "{out}");
+    assert!(out.contains(r#""device_key":"file""#), "{out}");
+    // the key is not in the store file, and later commands open it with no prompt
+    let key = std::fs::read_to_string(dir.join("device.key")).unwrap();
+    let raw = std::fs::read(dir.join("store")).unwrap();
+    assert!(!raw.windows(64).any(|w| w == key.trim().as_bytes()));
+    let (code, out) = e.run(&["devices"]);
+    assert_eq!(code, 0, "{out}");
+    // status is honest: format v3, the key in a file, the device named
+    let (code, out) = e.run(&["status"]);
+    assert_eq!(code, 0, "{out}");
+    let v: serde_json::Value = serde_json::from_str(out.lines().find(|l| l.starts_with('{')).unwrap()).unwrap();
+    assert_eq!((v["format"].as_u64(), v["device_key"].as_str(), v["old_format"].as_bool()), (Some(3), Some("file"), Some(false)));
+    assert_eq!(v["device"], "dev-0123456789abcdef0123");
+    // the old lock commands are gone: a note and exit 0, so a script does not break
+    for c in ["unlock", "lock", "lock-settings", "passcode-change"] {
+        let (code, out) = e.run(&[c]);
+        assert_eq!(code, 0, "{c}: {out}");
+        assert!(out.contains("no longer exists") || out.contains(r#""type":"deprecated""#), "{c}: {out}");
+    }
+    // the key file lost: status says "missing", a command says so in plain words and exits 3
+    std::fs::rename(dir.join("device.key"), dir.join("device.key.away")).unwrap();
+    let (code, out) = e.run(&["status"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(r#""device_key":"missing""#), "{out}");
+    let (code, out) = e.run(&["devices"]);
+    assert_eq!(code, 3, "{out}");
+    assert!(out.contains("chat key is not in the keyring") && out.contains("wipe-local"), "{out}");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn a_keyring_through_secret_tool_keeps_the_key_and_no_file_is_made() {
+    let r = relay();
+    let e = Env::new("keyring", r.port);
+    let bin = e.dir.join("bin");
+    fake_secret_tool(&bin);
+    let (code, out) = e.run_with_path(&bin, &["setup", "--label", "laptop"]);
+    assert_eq!(code, 0, "{out}");
+    let dir = profile(&e);
+    assert!(!dir.join("device.key").exists(), "the keyring took the key");
+    assert!(!out.contains("no keyring"), "{out}");
+    assert!(out.contains(r#""device_key":"keyring""#), "{out}");
+    // the entry is labelled for the person's keyring viewer and filed under the realm and account
+    let entries: Vec<String> =
+        std::fs::read_dir(bin.join("vault")).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into()).collect();
+    assert_eq!(entries.len(), 1, "{entries:?}");
+    assert!(entries[0].contains("example.com") && entries[0].contains("ann@example.com"), "{entries:?}");
+    // later commands read it back; without the tool on PATH the store cannot be opened (and nothing is invented)
+    let (code, out) = e.run_with_path(&bin, &["devices"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = e.run(&["devices"]);
+    assert_eq!(code, 3, "{out}");
+    // wipe-local clears the keyring entry too
+    let (code, out) = e.run_with_path(&bin, &["wipe-local"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(std::fs::read_dir(bin.join("vault")).unwrap().count(), 0, "the entry is gone");
+    let _ = std::fs::remove_dir_all(&e.dir);
+}
+
+#[test]
+fn an_old_words_locked_store_is_a_reset_not_a_migration() {
+    let r = relay();
+    let e = Env::new("old", r.port);
+    assert_eq!(setup_out(&e).0, 0);
+    let dir = profile(&e);
+    // turn the store into what 0.2.0 left: a header of version 2 (the only thing the format check reads)
+    {
+        use hearth_chat_store::Backend;
+        let mut b = hearth_chat_store::FileBackend::open(&dir.join("store")).unwrap();
+        b.put("header", &[0xa1, 0x61, b'v', 0x02]).unwrap();
+        b.flush().unwrap();
+    }
+    let (code, out) = e.run(&["ls", "--offline"]);
+    assert_eq!(code, 5, "{out}");
+    assert!(out.contains("chat_reset_required"), "{out}");
+    let (code, out) = e.run(&["status"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains(r#""old_format":true"#), "{out}");
+    assert!(dir.join("store").exists(), "nothing wipes itself");
+    assert_eq!(e.run(&["wipe-local"]).0, 0);
+    assert_eq!(setup_out(&e).0, 0, "and set up again works");
     let _ = std::fs::remove_dir_all(&e.dir);
 }

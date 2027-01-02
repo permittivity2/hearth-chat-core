@@ -1,36 +1,13 @@
 // The Swift bindings end to end on the iOS simulator, through the relay stub (tests/relay-stub/relay.mjs on the
 // Mac's loopback, which the simulator shares): the same scenario as tests/kotlin/Scenario.kt and the web client's
-// tests/wasm/scenario.mjs. Each device: a ChatClient over its own ChatStore file in the app container, whose
-// DeviceSecret is a CryptoKit HMAC key (the Keychain / Secure Enclave's stand-in) and whose BootIdProvider the test
-// can "restart". The relay's address comes from RELAY_URL (xcodebuild passes TEST_RUNNER_RELAY_URL through).
+// tests/wasm/scenario.mjs. Each device: a ChatClient over its own ChatStore file in the app container (format v3),
+// locked by a 32-byte device key from generateDeviceKey() that the test keeps in memory (the Keychain's stand-in). The relay's address comes from RELAY_URL (xcodebuild passes TEST_RUNNER_RELAY_URL through).
 //   tests/swift/run-simulator.sh   (on the Mac: builds, starts the relay, runs xcodebuild test on a simulator)
 
 import CryptoKit
 import Foundation
 import XCTest
 @testable import HearthChat
-
-final class HmacSecret: DeviceSecret, @unchecked Sendable {
-    private let key = SymmetricKey(size: .bits256)
-    private let lock = NSLock()
-    private var n = 0
-    var calls: Int { lock.lock(); defer { lock.unlock() }; return n }
-    func mix(challenge: Data) throws -> Data {
-        lock.lock(); n += 1; lock.unlock()
-        return Data(HMAC<SHA256>.authenticationCode(for: challenge, using: key))
-    }
-}
-
-final class TestBoot: BootIdProvider, @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: String
-    init(_ v: String) { value = v }
-    var id: String {
-        get { lock.lock(); defer { lock.unlock() }; return value }
-        set { lock.lock(); value = newValue; lock.unlock() }
-    }
-    func bootId() throws -> String { id }
-}
 
 struct RelayError: Error, CustomStringConvertible { let description: String }
 
@@ -66,8 +43,7 @@ func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters:
 final class Dev {
     let relay: Relay
     let address: String
-    let secret = HmacSecret()
-    let boot = TestBoot("boot-1")
+    let deviceKey: Data
     let path: String
     var store: ChatStore
     var deviceId = ""
@@ -75,13 +51,15 @@ final class Dev {
     var cursor = ""
     var read: [String] = []
 
-    init(_ relay: Relay, _ address: String, _ dir: URL, _ passcode: Passcode, _ window: UnlockWindow) throws {
+    init(_ relay: Relay, _ address: String, _ dir: URL) throws {
         self.relay = relay
+        deviceKey = try generateDeviceKey()
         self.address = address
         path = dir.appendingPathComponent("\(address).store").path
-        store = try ChatStore.open(path: path, secret: secret, boot: boot)
+        store = try ChatStore.open(path: path)
         XCTAssertFalse(try store.exists(), "\(address): no store before first use")
-        try store.create(passcode: passcode, window: window, wipeAfter: 0)
+        XCTAssertEqual(deviceKey.count, 32, "\(address): a device key is 32 random bytes")
+        try store.createWithDeviceKey(deviceKey: deviceKey)
         deviceId = try field(relay.call(address, nil, "POST", "/chat/devices", #"{"label":"ios","kind":"phone"}"#), "device_id")
         client = try ChatClient(address: address, deviceId: deviceId)
         _ = try api("PUT", "/chat/identity", client.createIdentity(kind: "phone", label: "ios"))
@@ -143,12 +121,11 @@ final class ScenarioTests: XCTestCase {
         XCTAssertThrowsError(try checkPasscode(passcode: .pin(digits: "12345")), "a 5-digit PIN is refused")
         XCTAssertLessThan(passcodeStrength(passcode: .pin(digits: "123456")), passcodeStrength(passcode: .pin(digits: "402917")))
 
-        let annPass = Passcode.words(text: "abacus zoning hurry mango")
-        let bobPass = Passcode.passphrase(text: "correct horse battery staple")
-        let ann = try Dev(relay, "ann@example.com", dir, annPass, .everyOpen)
-        let bob = try Dev(relay, "bob@example.com", dir, bobPass, .daily)
-        let cat = try Dev(relay, "cat@example.com", dir, .words(text: "abdomen zoom hurry mango"), .weekly)
-        XCTAssertGreaterThanOrEqual(bob.secret.calls, 2, "the store asked the device secret (the wrap, the cached unlock)")
+        XCTAssertEqual(retryDelayMs(failed: 5), 0, "retryDelayMs is inert since 0.3.0")
+        let ann = try Dev(relay, "ann@example.com", dir)
+        let bob = try Dev(relay, "bob@example.com", dir)
+        let cat = try Dev(relay, "cat@example.com", dir)
+        XCTAssertTrue(try ann.store.isOpen(), "a new store is open: nothing was typed")
 
         // ann starts a conversation with bob: a message request on bob's side
         try ann.trust(["bob@example.com", "ann@example.com"])
@@ -218,49 +195,27 @@ final class ScenarioTests: XCTestCase {
         try bob.sync(); try ann.sync(); try cat.sync()
         XCTAssertTrue(bob.read.contains("welcome back") && ann.read.contains("glad to be back") && cat.read.contains("glad to be back"))
 
-        // the lock: background and back (daily: resume, same boot), a wrong passcode, the right one
-        try bob.store.lock()
-        XCTAssertTrue(try bob.store.status().resumable)
-        try bob.store.resume()
-        XCTAssertFalse(try bob.store.isLocked())
-        try bob.store.lock()
-        XCTAssertThrowsError(try bob.store.unlock(passcode: annPass)) { e in
-            guard case ChatError.WrongPasscode(let failed, _, _) = e else { return XCTFail("\(e)") }
-            XCTAssertEqual(failed, 1)
-        }
-        try bob.store.unlock(passcode: bobPass)
-        XCTAssertEqual(try bob.store.status().failed, 0)
-
-        // the restart rule
+        // a wrong key does not open it (and counts nothing); the right one does, at once, after the app ends
         try bob.store.saveClient(client: bob.client)
-        bob.boot.id = "boot-2"
-        bob.store = try ChatStore.open(path: bob.path, secret: bob.secret, boot: bob.boot)
-        XCTAssertTrue(try bob.store.isLocked())
-        XCTAssertFalse(try bob.store.status().resumable)
-        XCTAssertThrowsError(try bob.store.resume()) { e in XCTAssertEqual(e as? ChatError, .RestartNeedsPasscode) }
-        try bob.store.unlock(passcode: bobPass)
+        try bob.store.closeStore()
+        XCTAssertFalse(try bob.store.isOpen())
+        bob.store = try ChatStore.open(path: bob.path)
+        XCTAssertEqual(try bob.store.format(), .current)
+        XCTAssertFalse(try bob.store.isOpen())
+        for _ in 0..<5 {
+            XCTAssertThrowsError(try bob.store.openWithDeviceKey(deviceKey: generateDeviceKey())) { e in XCTAssertEqual(e as? ChatError, .WrongDeviceKey) }
+        }
+        try bob.store.openWithDeviceKey(deviceKey: bob.deviceKey)
         bob.client = try bob.store.loadClient()!
         XCTAssertEqual(try bob.client.deviceId(), bob.deviceId)
         try ann.send(gid, "after the restart")
         try bob.sync()
         XCTAssertTrue(bob.read.contains("after the restart"))
 
-        // verified marks, the three-step passcode change, lockHard
+        // verified marks
         try bob.client.setVerified(address: "ann@example.com", verified: true)
         try bob.store.saveClient(client: bob.client)
         XCTAssertTrue(try bob.store.loadClient()!.isVerified(address: "ann@example.com"))
-        let c1 = try bob.store.beginChangePasscode(old: bobPass, new: .words(text: "acorn zoom hurry mango"))
-        let c2 = try bob.store.continueChangePasscode(mixedOld: bob.secret.mix(challenge: c1))
-        try bob.store.finishChangePasscode(mixedNew: bob.secret.mix(challenge: c2))
-        try bob.store.lock()
-        XCTAssertThrowsError(try bob.store.unlock(passcode: bobPass), "the old passcode no longer opens it")
-        let ch = try bob.store.beginUnlock(passcode: .words(text: "acorn zoom hurry mango"))
-        try bob.store.finishUnlock(mixed: bob.secret.mix(challenge: ch))
-        try bob.store.cacheUnlock(mixed: bob.secret.mix(challenge: bob.store.sessionChallenge()))
-        XCTAssertEqual(try bob.store.loadClient()!.deviceId(), bob.deviceId)
-        try bob.store.lockHard()
-        XCTAssertThrowsError(try bob.store.resume()) { e in XCTAssertEqual(e as? ChatError, .NoSession) }
-        try bob.store.unlock(passcode: .words(text: "acorn zoom hurry mango"))
 
         // several threads at once
         let group = DispatchGroup()

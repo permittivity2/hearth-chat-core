@@ -1,6 +1,6 @@
 [package]
 name = "hearth-chat-cli"
-description = "hearth-chat: the Hearth Chat client for the terminal (hearth-chat-core over the realm's API; an encrypted store per profile; the app lock)"
+description = "hearth-chat: the Hearth Chat client for the terminal (hearth-chat-core over the realm's API; an encrypted store per profile, locked by a device key)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-# tests only, never in a shipped build: HEARTH_CHAT_TEST_BOOT_ID_FILE replaces the kernel's boot id (the restart rule's
+# tests only, never in a shipped build: HEARTH_CHAT_TEST_KILL_BEFORE_POST kills the process before a post (the outbox
 # proof in the sandbox end-to-end script); `hearth-chat --version` says "test hooks" when it is on
 test-hooks = []
 

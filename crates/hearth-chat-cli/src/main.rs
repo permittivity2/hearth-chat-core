@@ -3,9 +3,9 @@
 //! (package python3-hearth-chat) drive this program; it also runs on its own. See hearth-chat(1).
 //!
 //! ```text
-//! hearth-chat [--json] --realm BD --account ADDR [--api URL] [--token-fd N] [--passcode-fd N | --passcode-file F] COMMAND ...
-//!   setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N]   make this terminal a device
-//!   status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change | words | wipe-local
+//! hearth-chat [--json] --realm BD --account ADDR [--api URL] [--token-fd N] COMMAND ...
+//!   setup [--label L] [--join]         make this terminal a device (asks nothing: the device key is made and kept for you)
+//!   status | words | wipe-local        (unlock, lock, lock-settings and passcode-change are gone: see the Vault)
 //!   ls | requests | accept C | decline C | block C
 //!   new ADDRESS... [--name N]          send C|ADDRESS [--reply ID]  (the text on standard input)
 //!   read C [--since N] [--limit N] [--follow] [--offline]       sync | wait [--timeout N]
@@ -19,6 +19,8 @@ mod api;
 mod keyring;
 mod out;
 mod state;
+// the terminal prompts (words, animals) are the Vault's enrolment tools (step V2b); nothing calls them in 0.3.0
+#[allow(dead_code)]
 mod tty;
 
 use std::io::{BufRead, Read};
@@ -32,7 +34,8 @@ use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::format::safety;
 use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DeviceProblem, DirectoryEntry, Event, Outgoing};
-use hearth_chat_store::{KdfParams, LockPolicy, Passcode, Rules, StoreError, UnlockWindow};
+use hearth_chat_store::{StoreError, StoreFormat};
+use keyring::KeyStore;
 use out::Out;
 use serde_json::{json, Value};
 use state::{now_ms, DirLock, State};
@@ -46,8 +49,9 @@ pub const ALPHA_NOTICE: &str =
 /// What `setup` says before anything else (never silenced).
 pub const ALPHA_SETUP: &str = "What alpha means here, before you set it up:
   - Messages are end-to-end encrypted: the realm's server only ever holds ciphertext it cannot read.
-  - On this device they are encrypted again under your chat passcode. If you forget the passcode, the messages on this
-    device are lost: the server cannot recover them, and there is no recovery key yet.
+  - On this device they are encrypted again under a key this terminal keeps for you (your keyring, or a file on a machine
+    without one). Nothing is typed to open them. If this terminal's key or its files are lost, the messages on it are
+    gone, and only your other devices still have them.
   - No external security review has been done yet.
   - It can change or break without notice, and messages can be lost.";
 
@@ -74,7 +78,7 @@ fn classify(code: i32, e: &str) -> (i32, &'static str) {
     } else if e == api::UNAUTHORIZED {
         (code, "unauthorized")
     } else if code == LOCKED {
-        (code, "locked")
+        (code, "device_key_missing")
     } else {
         (code, "error")
     }
@@ -100,11 +104,7 @@ struct Cx {
     out: Out,
     dir: PathBuf,
     address: String,
-    kdf: KdfParams,
-    passcode_fd: Option<i32>,
-    passcode_file: Option<PathBuf>,
-    new_passcode_fd: Option<i32>,
-    new_passcode_file: Option<PathBuf>,
+    keys: KeyStore,
     /// standard input already read for a text (one-shot) or the text of a serve request
     text: Option<zeroize::Zeroizing<String>>,
 }
@@ -178,69 +178,45 @@ impl Args {
     }
 }
 
-// ---- the passcode and the lock -------------------------------------------------------------------------------------------
-
-/// The passcode from what the caller named, else the person at the terminal.
-fn passcode(cx: &mut Cx, kind: hearth_chat_store::PasscodeKind) -> R<Passcode> {
-    if let Some(fd) = cx.passcode_fd.take() {
-        return tty::from_fd(fd, &Rules::open_existing()).map_err(|e| Fail(LOCKED, e));
-    }
-    if let Some(f) = &cx.passcode_file {
-        return tty::from_file(f, &Rules::open_existing()).map_err(|e| Fail(LOCKED, e));
-    }
-    match tty::Tty::open() {
-        Some(mut t) => t.passcode(kind).map_err(|e| Fail(LOCKED, e)),
-        None => Err(Fail(
-            LOCKED,
-            "the chat store is locked and there is no terminal to ask: give --passcode-fd N or --passcode-file FILE".into(),
-        )),
-    }
-}
+// ---- the device key ---------------------------------------------------------------------------------------------------
 
 fn store_words(e: &StoreError) -> Fail {
-    Fail(LOCKED, e.to_string())
+    match e {
+        // an old (words-locked) store is the realm's reset: the caller wipes it and sets up again
+        StoreError::OldFormat { .. } => Fail(RESET, format!("{}: {}", api::RESET_REQUIRED, api::RESET_SENTENCE)),
+        StoreError::WrongDeviceKey => Fail(
+            LOCKED,
+            "this terminal's chat key does not open its chat store (the key was replaced or lost): `hearth-cli chat wipe-local`, then set chat up again".into(),
+        ),
+        e => Fail(FAIL, e.to_string()),
+    }
 }
 
-/// Open the store if it is not, and unlock it: the cached unlock first (within the window, this boot), else the passcode.
-fn unlocked<'a>(cx: &mut Cx, st: &'a mut Option<State>) -> R<&'a mut State> {
+/// Open the store with this terminal's device key (nothing is typed). A store that is not open yet is opened and read;
+/// one that is stays as it is.
+fn opened<'a>(cx: &mut Cx, st: &'a mut Option<State>) -> R<&'a mut State> {
     if st.is_none() {
-        *st = Some(State::open_locked(&cx.dir)?);
+        *st = Some(open_state(cx)?);
     }
-    let s = st.as_mut().unwrap();
-    if !s.is_locked() {
-        return Ok(s);
+    Ok(st.as_mut().unwrap())
+}
+
+fn open_state(cx: &Cx) -> R<State> {
+    match state::format(&cx.dir)? {
+        StoreFormat::Absent => return Err("this terminal is no chat device yet: hearth-cli chat setup".into()),
+        StoreFormat::Old { .. } => return Err(Fail(RESET, format!("{}: {}", api::RESET_REQUIRED, api::RESET_SENTENCE))),
+        StoreFormat::Current => {}
     }
-    let status = s.store.status(&state::context()).map_err(|e| store_words(&e))?;
-    let named = cx.passcode_fd.is_some() || cx.passcode_file.is_some();
-    if status.resumable && !named {
-        match s.resume() {
-            Ok(()) => {
-                s.load()?;
-                return Ok(s);
-            }
-            Err(StoreError::RestartNeedsPasscode) => cx.out.note("the computer restarted since the last unlock: the passcode is needed"),
-            Err(StoreError::WindowExpired) => cx.out.note("the unlock window passed: the passcode is needed"),
-            Err(_) => {}
-        }
-    } else if !named && s.store.status(&state::context()).map(|x| x.window != UnlockWindow::EveryOpen).unwrap_or(false) {
-        // a cached unlock of another boot is refused (and deleted) by the store: say why the passcode is asked
-        if let Err(StoreError::RestartNeedsPasscode) = s.resume() {
-            cx.out.note("the computer restarted since the last unlock: the passcode is needed");
-        }
-    }
-    let tries = if named { 1 } else { 3 };
-    for i in 0..tries {
-        let p = passcode(cx, status.kind)?;
-        match s.unlock(&p) {
-            Ok(()) => {
-                s.load()?;
-                return Ok(s);
-            }
-            Err(e @ StoreError::WrongPasscode { retry_in_ms: 0, .. }) if i + 1 < tries => cx.out.note(&e.to_string()),
-            Err(e) => return Err(store_words(&e)),
-        }
-    }
-    Err(Fail(LOCKED, "the chat store stays locked".into()))
+    let Some((key, _)) = cx.keys.fetch()? else {
+        return Err(Fail(
+            LOCKED,
+            format!(
+                "this terminal's chat key is not in the keyring and not at {}: its chats cannot be opened. `hearth-cli chat wipe-local`, then set chat up again",
+                cx.keys.file().display()
+            ),
+        ));
+    };
+    State::open(&cx.dir, &key).map_err(|e| store_words(&e))
 }
 
 // ---- identities ---------------------------------------------------------------------------------------------------------
@@ -1054,27 +1030,32 @@ fn join(v: &Value) -> String {
     }
 }
 
-fn parse_window(w: &str) -> R<UnlockWindow> {
-    UnlockWindow::parse(w).ok_or_else(|| Fail(USAGE, "--window is every-open, daily or weekly".into()))
-}
-fn parse_wipe(w: &str) -> R<Option<u32>> {
-    if w == "off" || w == "0" {
-        return Ok(None);
+/// Where this profile's chat key is kept: "keyring", "file" or "missing" (the store is there and the key is not).
+fn key_home(cx: &Cx) -> &'static str {
+    match cx.keys.fetch() {
+        Ok(Some((_, w))) => w.as_str(),
+        _ => "missing",
     }
-    let n: u32 = w.parse().map_err(|_| Fail(USAGE, "--wipe-after is a number (5 or more) or off".into()))?;
-    if n < hearth_chat_store::MIN_WIPE_AFTER {
-        return Err(Fail(USAGE, format!("--wipe-after: at least {} (fewer would erase by accident)", hearth_chat_store::MIN_WIPE_AFTER)));
-    }
-    Ok(Some(n))
 }
 
-fn status_json(st: &State) -> R<Value> {
-    let x = st.store.status(&state::context()).map_err(|e| store_words(&e))?;
-    Ok(json!({"type": "status", "set_up": true, "locked": st.is_locked(), "passcode": x.kind.as_str(), "window": x.window.as_str(),
-              "wipe_after": x.wipe_after, "failed": x.failed, "retry_in_ms": x.retry_in_ms, "resumable": x.resumable,
-              "address": if st.is_locked() { Value::Null } else { json!(st.address) },
-              "device": if st.is_locked() { Value::Null } else { json!(st.device_id().unwrap_or_default()) },
-              "cursor": if st.is_locked() { Value::Null } else { json!(st.cursor) }}))
+/// `status`, honest without opening anything that is not needed: what is on disk, where the key is, and (with the key)
+/// the device, address and cursor.
+fn status_json(cx: &Cx, st: Option<&State>) -> R<Value> {
+    let fmt = state::format(&cx.dir)?;
+    let (format, old) = match fmt {
+        StoreFormat::Absent => return Ok(json!({"type": "status", "set_up": false})),
+        StoreFormat::Current => (hearth_chat_store::STORE_VERSION, false),
+        StoreFormat::Old { version } => (version, true),
+    };
+    let mut v = json!({"type": "status", "set_up": true, "format": format, "old_format": old, "device_key": key_home(cx), "locked": false,
+                       "reset_epoch": state::read_epoch(&cx.dir)});
+    if let Some(st) = st {
+        v["address"] = json!(st.address);
+        v["device"] = json!(st.device_id().unwrap_or_default());
+        v["cursor"] = json!(st.cursor);
+        v["generation"] = json!(st.store.generation().unwrap_or(0));
+    }
+    Ok(v)
 }
 
 // ---- the commands ---------------------------------------------------------------------------------------------------------
@@ -1103,7 +1084,9 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
     }
 
     // the epoch recorded with the store: none on a store of the alpha (made before the reset), which is a reset
-    if !matches!(cmd, "setup" | "words" | "wipe-local" | "status" | "lock") && state::exists(&cx.dir)? {
+    if !matches!(cmd, "setup" | "words" | "wipe-local" | "status" | "lock" | "unlock" | "lock-settings" | "passcode-change")
+        && state::exists(&cx.dir)?
+    {
         match state::read_epoch(&cx.dir) {
             Some(e) => cx.api.set_recorded_epoch(Some(e)),
             None => return Err(Fail(RESET, format!("{}: {}", api::RESET_REQUIRED, api::RESET_SENTENCE))),
@@ -1116,20 +1099,9 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                 return Err(Fail(USAGE, format!("this terminal is a chat device of {} already (hearth-cli chat status)", cx.address)));
             }
             let label = a.opt("label").unwrap_or_else(|| format!("{} (terminal)", hostname()));
-            let window = parse_window(&a.opt("window").unwrap_or_else(|| "every-open".into()))?;
-            let wipe_after = parse_wipe(&a.opt("wipe-after").unwrap_or_else(|| "off".into()))?;
             let n: usize = a.num("key-packages")?.unwrap_or(50) as usize;
-            // the passcode first: nothing is registered if none is set
-            let pass = if let Some(fd) = cx.passcode_fd.take() {
-                tty::from_fd(fd, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
-            } else if let Some(f) = &cx.passcode_file {
-                tty::from_file(f, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
-            } else {
-                tty::Tty::open()
-                    .ok_or("setting up needs a passcode: run it in a terminal, or give --passcode-fd N / --passcode-file FILE")?
-                    .new_passcode()
-                    .map_err(|e| Fail(USAGE, e))?
-            };
+            // nothing is asked: the device key is made and kept (the keyring, else a 0600 file) after the realm has
+            // answered, so nothing is left behind when it refuses
             state::make_private_dir(&cx.dir)?;
             // the realm's reset epoch first (a GET needs no device), sent back as setup_epoch: a client that does not is
             // refused 409 chat_reset_required
@@ -1143,7 +1115,11 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let device = Device::new(&cx.address, &id).map_err(s)?;
             let kps: Vec<String> = device.key_packages(n, false).map_err(s)?.iter().map(|k| b64(k)).collect();
             let lr = b64(&device.key_packages(1, true).map_err(s)?[0]);
-            let mut st = State::create(&cx.dir, &pass, cx.kdf, LockPolicy { window, wipe_after }, device, cx.address.clone())?;
+            let (key, home) = cx.keys.create()?;
+            if home == keyring::Where::File {
+                cx.out.note(keyring::FILE_NOTICE);
+            }
+            let mut st = State::create(&cx.dir, &key, device, cx.address.clone())?;
             state::write_epoch(&cx.dir, epoch)?;
             cx.api.set_recorded_epoch(Some(epoch));
             if a.has("join") {
@@ -1164,54 +1140,56 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             st.save()?;
             let up = cx.api.ok("POST", "/chat/keypackages", Some(&id), Some(&json!({"key_packages": kps, "last_resort": lr})))?;
             cx.out.emit(
-                json!({"type": "device", "device": id, "address": st.address, "key_packages": up["count"], "window": window.as_str(), "wipe_after": wipe_after}),
-                Some(format!("this terminal is chat device {id} of {} (unlock: {}; wipe after wrong passcodes: {})", st.address, window.as_str(), wipe_after.map(|n| n.to_string()).unwrap_or("off".into()))),
+                json!({"type": "device", "device": id, "address": st.address, "key_packages": up["count"], "device_key": home.as_str()}),
+                Some(format!(
+                    "this terminal is chat device {id} of {} (its chat key is kept in {})",
+                    st.address,
+                    if home == keyring::Where::Keyring { "your keyring" } else { "a file" }
+                )),
             );
             *slot = Some(st);
         }
 
         "status" => {
-            if !state::exists(&cx.dir)? {
-                cx.out.emit(
-                    json!({"type": "status", "set_up": false}),
-                    Some("this terminal is no chat device yet: hearth-cli chat setup".into()),
-                );
-                return Ok(OK);
+            // honest without failing: what is on disk, where the key is, and the device when the key opens it
+            let opened_now = match (state::format(&cx.dir)?, slot.is_some()) {
+                (StoreFormat::Current, false) => open_state(cx).ok(),
+                _ => None,
+            };
+            if let Some(o) = opened_now {
+                *slot = Some(o);
             }
-            if slot.is_none() {
-                *slot = Some(State::open_locked(&cx.dir)?);
-            }
-            let st = slot.as_ref().unwrap();
-            let v = status_json(st)?;
-            let h = format!(
-                "chat store: {}; passcode: {}; unlock lasts: {}; wipe after: {}; wrong passcodes in a row: {}{}",
-                if st.is_locked() { "locked" } else { "unlocked" },
-                v["passcode"].as_str().unwrap_or("?"),
-                v["window"].as_str().unwrap_or("?"),
-                v["wipe_after"].as_u64().map(|n| n.to_string()).unwrap_or("off".into()),
-                v["failed"],
-                if v["resumable"].as_bool().unwrap_or(false) { "; a cached unlock is valid for this boot" } else { "" }
-            );
+            let v = status_json(cx, slot.as_ref())?;
+            let h = if v["set_up"] == json!(false) {
+                "this terminal is no chat device yet: hearth-cli chat setup".to_string()
+            } else if v["old_format"] == json!(true) {
+                "the chat store here is from the alpha (words-locked): it is not migrated. hearth-cli chat wipe-local, then set up again"
+                    .to_string()
+            } else {
+                format!(
+                    "chat store: format v{}, {}; chat key: {}{}",
+                    v["format"],
+                    if slot.is_some() { "open" } else { "cannot be opened" },
+                    v["device_key"].as_str().unwrap_or("?"),
+                    match v["device"].as_str() {
+                        Some(d) => format!("; device {d} of {}", v["address"].as_str().unwrap_or("?")),
+                        None => String::new(),
+                    }
+                )
+            };
             cx.out.emit(v, Some(h));
         }
 
-        "unlock" => {
-            let st = unlocked(cx, slot)?;
-            let x = st.store.status(&state::context()).map_err(|e| store_words(&e))?;
-            cx.out.emit(
-                json!({"type": "unlocked", "window": x.window.as_str()}),
-                Some(match x.window {
-                    UnlockWindow::EveryOpen => "unlocked (for this command only: the unlock setting is every open)".into(),
-                    w => format!(
-                        "unlocked: no passcode needed for {} on this computer until it restarts or `hearth-cli chat lock`",
-                        if w == UnlockWindow::Daily { "a day" } else { "a week" }
-                    ),
-                }),
-            );
+        // gone with the lock: kept so a script does not break (exit 0, a note, nothing done)
+        "unlock" | "lock" | "lock-settings" | "passcode-change" => {
+            let text = format!("`{cmd}` no longer exists: this terminal's chat is opened by its device key, with nothing to type, and has no lock. A stronger protection, the Vault, is planned; until then there is nothing to do here");
+            cx.out.note(&text);
+            cx.out.emit(json!({"type": "deprecated", "command": cmd, "note": text}), None);
         }
 
         // four new words for a passcode (the core's generator: the same function the apps and the browser call), with
-        // the recovery sheet's content for this account. Prints the words: run it where nobody watches.
+        // the recovery sheet's content for this account. Prints the words: run it where nobody watches. The Vault's
+        // enrolment uses them; chat setup does not.
         "words" => {
             let words = hearth_chat_store::words::generate_passcode_words().map_err(|e| Fail(USAGE, e.to_string()))?;
             let sheet = hearth_chat_store::words::recovery_sheet(&words, &cx.address, &utc_date(state::now_ms()))
@@ -1229,12 +1207,14 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             );
         }
 
-        // the server said chat was reset: erase the chats on this terminal without opening them (no migration)
+        // the server said chat was reset (or the store is an old one): erase the chats on this terminal without opening
+        // them (no migration), and the device key with them
         "wipe-local" => {
             let path = state::store_path(&cx.dir);
             let mut b = hearth_chat_store::FileBackend::open(&path).map_err(|e| Fail(USAGE, e.to_string()))?;
             hearth_chat_store::wipe_local_chat_store(&mut b).map_err(|e| Fail(USAGE, e.to_string()))?;
-            for p in [path, cx.dir.join("device.secret"), cx.dir.join(state::EPOCH_FILE)] {
+            cx.keys.forget()?;
+            for p in [path, cx.dir.join("device.secret"), cx.dir.join("lock.stamp"), cx.dir.join(state::EPOCH_FILE)] {
                 match std::fs::remove_file(&p) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1245,76 +1225,8 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             cx.out.emit(json!({"type": "wiped"}), Some("the chats on this terminal are erased. Run `setup` to set chat up again.".into()));
         }
 
-        "lock" => {
-            if slot.is_none() {
-                *slot = Some(State::open_locked(&cx.dir)?);
-            }
-            let st = slot.as_mut().unwrap();
-            st.store.lock_hard().map_err(|e| store_words(&e))?;
-            st.device = None;
-            st.flushed();
-            state::write_private(&cx.dir.join("lock.stamp"), now_ms().to_string().as_bytes())?;
-            cx.out.emit(
-                json!({"type": "locked"}),
-                Some("locked: the passcode is needed next time (and a running hearth-cli chat interactive or watch locks itself)".into()),
-            );
-        }
-
-        "lock-settings" => {
-            if a.opt("window").is_none() && a.opt("wipe-after").is_none() {
-                return run_cmd_unlocked_status(cx, slot);
-            }
-            let st = unlocked(cx, slot)?;
-            let cur = st.store.status(&state::context()).map_err(|e| store_words(&e))?;
-            let window = match a.opt("window") {
-                Some(w) => parse_window(&w)?,
-                None => cur.window,
-            };
-            let wipe_after = match a.opt("wipe-after") {
-                Some(w) => parse_wipe(&w)?,
-                None => cur.wipe_after,
-            };
-            st.store.set_policy(LockPolicy { window, wipe_after }).map_err(|e| store_words(&e))?;
-            st.flushed();
-            cx.out.emit(
-                json!({"type": "lock-settings", "window": window.as_str(), "wipe_after": wipe_after}),
-                Some(format!(
-                    "unlock lasts: {}; wipe after wrong passcodes: {} (the next unlock starts the new window)",
-                    window.as_str(),
-                    wipe_after.map(|n| n.to_string()).unwrap_or("off".into())
-                )),
-            );
-        }
-
-        "passcode-change" => {
-            if slot.is_none() {
-                *slot = Some(State::open_locked(&cx.dir)?);
-            }
-            let kind = slot.as_ref().unwrap().store.status(&state::context()).map_err(|e| store_words(&e))?.kind;
-            let old = passcode(cx, kind)?;
-            let new = if let Some(fd) = cx.new_passcode_fd.take() {
-                tty::from_fd(fd, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
-            } else if let Some(f) = &cx.new_passcode_file {
-                tty::from_file(f, &Rules::strict()).map_err(|e| Fail(USAGE, e))?
-            } else {
-                tty::Tty::open()
-                    .ok_or("the new passcode: --new-passcode-fd N, --new-passcode-file FILE, or a terminal")?
-                    .new_passcode()
-                    .map_err(|e| Fail(USAGE, e))?
-            };
-            let st = slot.as_mut().unwrap();
-            let sec = state::secret(&cx.dir)?;
-            st.store.change_passcode(&old, &new, &sec, cx.kdf, &state::context()).map_err(|e| store_words(&e))?;
-            st.load()?;
-            st.flushed();
-            cx.out.emit(
-                json!({"type": "passcode-changed", "passcode": new.kind().as_str()}),
-                Some(format!("the chat passcode is changed (now a {})", new.kind().as_str())),
-            );
-        }
-
         "ls" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             if !a.has("offline") {
                 sync_quiet(cx, st)?;
             }
@@ -1365,7 +1277,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "requests" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             if !a.has("offline") {
                 sync_quiet(cx, st)?;
             }
@@ -1386,7 +1298,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "accept" | "decline" | "block" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let word = pos(0, &format!("{cmd} CONVERSATION"))?;
             if !a.has("offline") {
                 sync_quiet(cx, st)?;
@@ -1418,7 +1330,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "new" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let addrs: Vec<String> = a.pos.iter().map(|x| x.to_lowercase()).collect();
             if addrs.is_empty() {
                 return usage("new ADDRESS... [--name NAME]");
@@ -1429,7 +1341,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         "send" => {
             let word = pos(0, "send CONVERSATION|ADDRESS [--reply ID]   (the text on standard input)")?;
             let text = take_text(cx, "message")?;
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = match resolve(st, &word) {
                 Ok(g) => g,
@@ -1457,7 +1369,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "react" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let gid = resolve(st, &pos(0, "react CONVERSATION MESSAGE_ID EMOJI")?)?;
             let to =
                 MessageId::parse(&pos(1, "react CONVERSATION MESSAGE_ID EMOJI")?).map_err(|_| Fail(USAGE, "not a message id".into()))?;
@@ -1470,7 +1382,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         "name" => {
             let word = pos(0, "name CONVERSATION   (the name on standard input)")?;
             let name = take_text(cx, "name")?;
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let gid = resolve(st, &word)?;
             let env = st.dev_mut()?.rename(&gid, name.trim(), now_ms()).map_err(s)?;
             send_envelope(cx, st, &gid, &|_| Ok(env.clone()))?;
@@ -1480,7 +1392,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
             let word = pos(0, "read CONVERSATION [--since N] [--limit N] [--follow] [--offline]")?;
             let follow = a.has("follow");
             {
-                let st = unlocked(cx, slot)?;
+                let st = opened(cx, slot)?;
                 if !a.has("offline") {
                     sync_quiet(cx, st)?;
                 }
@@ -1502,9 +1414,6 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
                     let _g2 = lockfile.acquire()?;
                     let st = slot.as_mut().unwrap();
                     st.refresh()?;
-                    if st.lock_requested() {
-                        return Err(Fail(LOCKED, "locked (hearth-cli chat lock)".into()));
-                    }
                     sync_quiet(cx, st)?;
                     let recs = st.records(&g, last)?;
                     print_records(cx, &g, &recs);
@@ -1518,14 +1427,14 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "sync" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let n = sync_now(cx, st, a.has("no-commit"))?;
             cx.out.emit(json!({"type": "synced", "items": n, "cursor": st.cursor}), Some(format!("{n} new item(s)")));
         }
 
         "wait" => {
             let t = a.num("timeout")?.unwrap_or(25).min(25);
-            unlocked(cx, slot)?;
+            opened(cx, slot)?;
             drop(_g);
             long_poll(cx, slot.as_ref().unwrap(), t)?;
             let _g2 = lockfile.acquire()?;
@@ -1536,7 +1445,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "members" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             if !a.has("offline") {
                 sync_quiet(cx, st)?;
             }
@@ -1570,7 +1479,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "remove-stale" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = resolve(st, &pos(0, "remove-stale CONVERSATION")?)?;
             // judged by this device's copy of each account's list, which a relay can keep old: fetched again first, in
@@ -1600,7 +1509,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "replace" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let word = pos(0, "replace CONVERSATION [--confirm|--decline]")?;
             let pending = st.dev()?.pending_replacements();
             let gid = match pending.iter().find(|g| gid_text(g) == word || (word.len() >= 4 && gid_text(g).starts_with(&word))) {
@@ -1640,7 +1549,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "add" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = resolve(st, &pos(0, "add CONVERSATION ADDRESS...")?)?;
             let addrs: Vec<String> = a.pos[1..].iter().map(|x| x.to_lowercase()).collect();
@@ -1652,7 +1561,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "remove" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = resolve(st, &pos(0, "remove CONVERSATION ADDRESS...")?)?;
             for addr in a.pos[1..].iter().map(|x| x.to_lowercase()) {
@@ -1664,7 +1573,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "leave" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let gid = resolve(st, &pos(0, "leave CONVERSATION")?)?;
             let mut done = false;
@@ -1702,7 +1611,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "verify" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let addr = pos(0, "verify ADDRESS [--mark] [--accept-new-identity]")?.to_lowercase();
             let me = st.address.clone();
             fetch_identities(cx, st, &[addr.clone(), me], a.has("accept-new-identity"))?;
@@ -1723,7 +1632,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "devices" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let id = st.device_id()?;
             let v = cx.api.ok("GET", "/chat/devices", Some(&id), None)?;
             let me = st.address.clone();
@@ -1749,7 +1658,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "approve" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let id = pos(0, "approve DEVICE_ID KEY [--label L]")?;
             let key = STANDARD
@@ -1774,7 +1683,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "revoke" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             sync_quiet(cx, st)?;
             let id = pos(0, "revoke DEVICE_ID")?;
             if id == st.device_id()? {
@@ -1804,7 +1713,7 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
         }
 
         "identity" => {
-            let st = unlocked(cx, slot)?;
+            let st = opened(cx, slot)?;
             let d = st.dev()?;
             match d.trust().get(&st.address) {
                 Some(k) => cx.out.emit(
@@ -1817,22 +1726,6 @@ fn run_cmd(cx: &mut Cx, slot: &mut Option<State>, cmd: &str, raw: &[String]) -> 
 
         other => return Err(Fail(USAGE, format!("unknown command {other}: hearth-chat --help"))),
     }
-    Ok(OK)
-}
-
-fn run_cmd_unlocked_status(cx: &mut Cx, slot: &mut Option<State>) -> R<i32> {
-    if slot.is_none() {
-        *slot = Some(State::open_locked(&cx.dir)?);
-    }
-    let v = status_json(slot.as_ref().unwrap())?;
-    cx.out.emit(
-        json!({"type": "lock-settings", "window": v["window"], "wipe_after": v["wipe_after"]}),
-        Some(format!(
-            "unlock lasts: {}; wipe after wrong passcodes: {}",
-            v["window"].as_str().unwrap_or("?"),
-            v["wipe_after"].as_u64().map(|n| n.to_string()).unwrap_or("off".into())
-        )),
-    );
     Ok(OK)
 }
 
@@ -1859,30 +1752,24 @@ fn hostname() -> String {
 //
 // Requests, one per line: {"id": ..., "op": "cmd", "args": ["send", "<conv>"], "text": "..."} runs a command as above
 // (its events carry the id, then {"id", "type": "done", "code": N} or {"id", "type": "error", "error", "code": N,
-// "reason"}); {"op": "token", "token": "..."} replaces the API token (no answer); {"op": "status"}; {"op": "lock"} locks in
-// memory; {"op": "unlock"} asks the passcode at the terminal (/dev/tty); {"op": "quit"}. The store stays unlocked in this
-// process between requests (the person's "every open" is this program's run); `hearth-chat lock` elsewhere, or the end of
-// the unlock window, locks it ({"type": "locked"} is said before the next answer).
+// "reason"}); {"op": "token", "token": "..."} replaces the API token (no answer); {"op": "status"}; {"op": "quit"}.
+// The store is opened with the device key at the start (when there is a store) and stays open in this process.
+// {"op": "lock"} and {"op": "unlock"} are gone with the lock: they answer {"type": "deprecated"} and change nothing.
 
 fn serve(cx: &mut Cx, slot: &mut Option<State>) -> i32 {
     cx.out.json = true;
-    // unlock now if the caller handed a passcode in, or a cached unlock is valid; otherwise the first command asks
+    // open now: the key is the terminal's own, nothing is asked
     if state::exists(&cx.dir).unwrap_or(false) {
-        let lf = DirLock::open(&cx.dir);
-        if let Ok(lf) = lf {
+        if let Ok(lf) = DirLock::open(&cx.dir) {
             if let Ok(_g) = lf.acquire() {
-                if cx.passcode_fd.is_some() || cx.passcode_file.is_some() || resumable(&cx.dir) {
-                    if let Err(Fail(c, e)) = unlocked(cx, slot) {
-                        cx.out.emit(json!({"type": "error", "error": e, "code": c, "reason": "locked"}), None);
-                    }
+                if let Err(Fail(c, e)) = opened(cx, slot) {
+                    let (c, reason) = classify(c, &e);
+                    cx.out.emit(json!({"type": "error", "error": e, "code": c, "reason": reason}), None);
                 }
             }
         }
     }
-    // a passcode handed in is for the start only: after a lock, the person is asked at the terminal
-    cx.passcode_fd = None;
-    cx.passcode_file = None;
-    cx.out.emit(json!({"type": "ready", "version": VERSION, "locked": slot.as_ref().map(|s| s.is_locked()).unwrap_or(true)}), None);
+    cx.out.emit(json!({"type": "ready", "version": VERSION, "locked": false, "open": slot.is_some()}), None);
     let stdin = std::io::stdin();
     let mut line = zeroize::Zeroizing::new(String::new());
     loop {
@@ -1900,13 +1787,6 @@ fn serve(cx: &mut Cx, slot: &mut Option<State>) -> i32 {
             }
         };
         cx.out.id = req.get("id").cloned();
-        // the lock asked elsewhere, or the window over: lock before answering
-        if let Some(st) = slot.as_mut() {
-            if !st.is_locked() && (st.lock_requested() || window_over(st)) {
-                st.lock_memory();
-                cx.out.emit(json!({"type": "locked"}), None);
-            }
-        }
         let op = req["op"].as_str().unwrap_or("");
         let res: R<i32> = match op {
             "token" => {
@@ -1915,43 +1795,22 @@ fn serve(cx: &mut Cx, slot: &mut Option<State>) -> i32 {
             }
             "quit" => return OK,
             "status" => (|| {
-                if !state::exists(&cx.dir)? {
-                    cx.out.emit(json!({"type": "status", "set_up": false}), None);
-                    return Ok(OK);
-                }
-                if slot.is_none() {
-                    *slot = Some(State::open_locked(&cx.dir)?);
-                }
-                cx.out.emit(status_json(slot.as_ref().unwrap())?, None);
+                let v = status_json(cx, slot.as_ref())?;
+                cx.out.emit(v, None);
                 Ok(OK)
             })(),
-            "lock" => (|| {
-                // lock now (Ctrl-L): the keys out of memory and the cached unlock gone, so the passcode is needed
-                let lf = DirLock::open(&cx.dir)?;
-                let _g = lf.acquire()?;
-                if let Some(st) = slot.as_mut() {
-                    st.lock_memory();
-                    st.store.lock_hard().map_err(|e| store_words(&e))?;
-                    st.flushed();
-                }
-                cx.out.emit(json!({"type": "locked"}), None);
+            "lock" | "unlock" => {
+                cx.out.emit(
+                    json!({"type": "deprecated", "op": op, "note": "the chat store has no lock any more (0.3.0): it is opened by this terminal's device key"}),
+                    None,
+                );
                 Ok(OK)
-            })(),
-            "unlock" => (|| {
-                let lf = DirLock::open(&cx.dir)?;
-                let _g = lf.acquire()?;
-                if let Some(st) = slot.as_mut() {
-                    st.refresh().ok();
-                }
-                unlocked(cx, slot)?;
-                cx.out.emit(json!({"type": "unlocked"}), None);
-                Ok(OK)
-            })(),
+            }
             "cmd" => {
                 let args: Vec<String> = req["args"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect();
                 cx.text = req["text"].as_str().map(|t| zeroize::Zeroizing::new(t.to_string()));
                 match args.split_first() {
-                    Some((c, rest)) if c != "serve" && c != "setup" && c != "passcode-change" => run_cmd(cx, slot, c, rest),
+                    Some((c, rest)) if c != "serve" && c != "setup" => run_cmd(cx, slot, c, rest),
                     _ => Err(Fail(USAGE, "serve runs: ls, read, send, sync, members, add, remove, leave, name, verify, requests, accept, decline, block, devices, approve, revoke, status".into())),
                 }
             }
@@ -1968,32 +1827,20 @@ fn serve(cx: &mut Cx, slot: &mut Option<State>) -> i32 {
     }
 }
 
-fn resumable(dir: &Path) -> bool {
-    State::open_locked(dir).ok().and_then(|s| s.store.status(&state::context()).ok()).map(|x| x.resumable).unwrap_or(false)
-}
-
-fn window_over(st: &State) -> bool {
-    // the cached unlock gone (a hard lock, the window ended, a restart) while the store is not "every open"
-    match st.store.status(&state::context()) {
-        Ok(x) => x.window != UnlockWindow::EveryOpen && !x.resumable,
-        Err(_) => true,
-    }
-}
-
 // ---- main -------------------------------------------------------------------------------------------------------------------
 
 const HELP: &str = "hearth-chat: the Hearth Chat client for the terminal (end-to-end encrypted; see hearth-chat(1))
 
-usage: hearth-chat [--json] --realm BASE_DOMAIN --account ADDRESS [--api URL] [--token-fd N]
-                   [--passcode-fd N | --passcode-file FILE] COMMAND [ARGS]
+usage: hearth-chat [--json] --realm BASE_DOMAIN --account ADDRESS [--api URL] [--token-fd N] COMMAND [ARGS]
 
 The usual way is through hearth-cli: `hearth-cli chat ...` runs this program with the profile's realm, account and
-token. Run alone, it needs the token on a descriptor (--token-fd); the passcode is asked at the terminal or read from a
-descriptor or a 0600 file, never taken from the command line. Message text is read from standard input.
+token. Run alone, it needs the token on a descriptor (--token-fd). Nothing is typed to open the chats on this terminal:
+they are locked by a device key that `setup` makes and keeps in your keyring (secret-tool), or in a 0600 file on a
+machine without one. Message text is read from standard input.
 
 commands:
-  setup [--label L] [--join] [--window every-open|daily|weekly] [--wipe-after N|off]
-  status | unlock | lock | lock-settings [--window W] [--wipe-after N|off] | passcode-change | words | wipe-local
+  setup [--label L] [--join]
+  status | words | wipe-local       (unlock, lock, lock-settings, passcode-change: gone; they answer with a note and exit 0)
   ls | requests | accept C | decline C | block C
   new ADDRESS... [--name N] | send C|ADDRESS [--reply ID] | react C MSG_ID EMOJI | name C
   read C [--since N] [--limit N] [--follow] [--offline] | sync | wait [--timeout N]
@@ -2010,16 +1857,16 @@ options:
   --api URL                 https://api.BASE_DOMAIN/api/v1 by default
   --data-dir DIR            the device's directory (default ${XDG_DATA_HOME:-~/.local/share}/hearth-chat/REALM/ACCOUNT)
   --token-fd N              read the API token from descriptor N
-  --passcode-fd N           read the passcode (words:FOUR WORDS, animals:NAME,... or passphrase:TEXT) from descriptor N
-  --passcode-file FILE      the same from a file of mode 0600
-  --new-passcode-fd N / --new-passcode-file FILE   for passcode-change
   --ca FILE                 trust this CA too (a realm with its own CA)
   --version                 the version
-exit: 0 done, 1 failed, 2 usage, 3 locked or a wrong passcode, 4 refused (the other side, a trust check)
+  (--passcode-fd, --passcode-file, --new-passcode-fd, --new-passcode-file, --kdf-min, --window and --wipe-after are
+   accepted and ignored since 0.3.0, so an older caller does not break)
+exit: 0 done, 1 failed, 2 usage, 3 the chat key is missing or does not open the store, 4 refused (the other side, a trust
+check), 5 chat_reset_required (wipe-local, then setup)
 ";
 
 fn main() {
-    // no core dumps: an unlocked process holds keys
+    // no core dumps: an open process holds keys
     // SAFETY: setrlimit with a valid struct
     unsafe {
         let r = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
@@ -2048,7 +1895,6 @@ fn main() {
 fn main2(argv: Vec<String>) -> R<i32> {
     let mut g: std::collections::HashMap<&str, String> = Default::default();
     let mut json_mode = false;
-    let mut kdf = KdfParams::DEFAULT;
     let mut rest = vec![];
     let takes = [
         "--api",
@@ -2071,7 +1917,7 @@ fn main2(argv: Vec<String>) -> R<i32> {
             match a.as_str() {
                 "--version" | "-V" => {
                     let hooks = if cfg!(feature = "test-hooks") { " (test hooks: not for use)" } else { "" };
-                    println!("hearth-chat {VERSION} (hearth-chat-core {}, format v1){hooks}", hearth_chat_core::VERSION);
+                    println!("hearth-chat {VERSION} (hearth-chat-core {}, store format v3){hooks}", hearth_chat_core::VERSION);
                     return Ok(OK);
                 }
                 "--help" | "-h" | "help" => {
@@ -2079,7 +1925,7 @@ fn main2(argv: Vec<String>) -> R<i32> {
                     return Ok(OK);
                 }
                 "--json" => json_mode = true,
-                "--kdf-min" => kdf = KdfParams::MIN,
+                "--kdf-min" => {}
                 x if takes.contains(&x) => {
                     let v = it.next().ok_or_else(|| Fail(USAGE, format!("{x} needs a value")))?;
                     let k = takes.iter().find(|t| **t == x).unwrap();
@@ -2098,6 +1944,7 @@ fn main2(argv: Vec<String>) -> R<i32> {
         print!("{HELP}");
         return Ok(USAGE);
     };
+    // the passcode options of 0.2.0 are accepted and ignored: a caller that still passes them does not break
     let fd = |k: &str| -> R<Option<i32>> {
         g.get(k).map(|v| v.parse::<i32>().map_err(|_| Fail(USAGE, format!("{k} takes a descriptor number")))).transpose()
     };
@@ -2130,18 +1977,8 @@ fn main2(argv: Vec<String>) -> R<i32> {
         f.read_to_string(&mut t).map_err(|e| format!("--token-fd {n}: {e}"))?;
         api.set_token(t.lines().next().unwrap_or(""));
     }
-    let mut cx = Cx {
-        api,
-        out: Out::new(json_mode),
-        dir,
-        address: account,
-        kdf,
-        passcode_fd: fd("--passcode-fd")?,
-        passcode_file: g.get("--passcode-file").map(PathBuf::from),
-        new_passcode_fd: fd("--new-passcode-fd")?,
-        new_passcode_file: g.get("--new-passcode-file").map(PathBuf::from),
-        text: None,
-    };
+    let (dir2, account2) = (dir.clone(), account.clone());
+    let mut cx = Cx { api, out: Out::new(json_mode), dir, address: account, keys: KeyStore::new(&dir2, &realm, &account2), text: None };
     if alpha_notice(&cmd, json_mode) {
         eprintln!("{ALPHA_NOTICE}");
     }
@@ -2152,11 +1989,7 @@ fn main2(argv: Vec<String>) -> R<i32> {
     if cmd == "serve" {
         return Ok(serve(&mut cx, &mut slot));
     }
-    let r = run_cmd(&mut cx, &mut slot, &cmd, &rest);
-    if let Some(st) = slot.as_mut() {
-        st.lock_memory();
-    }
-    r
+    run_cmd(&mut cx, &mut slot, &cmd, &rest)
 }
 
 #[cfg(test)]

@@ -7,11 +7,11 @@
 //!
 //! **The device's state is encrypted at rest** (stage M1): `--state DIR` holds `store` (hearth-chat-store: the MLS
 //! state, the identity key, the trust store, the cursor, the transcript of what it read -- all encrypted) and
-//! `device.secret` (the device-bound secret, mode 0600). The passcode comes from `--passcode-file FILE` (one line:
-//! `pin:DIGITS`, `passphrase:TEXT` or `animals:NAME,NAME,...`), never from the command line.
+//! `device.key` (the device key, 32 random bytes, mode 0600, format v3). Nothing is typed; `--passcode-file` and `--kdf-min`
+//! of earlier versions are accepted and ignored.
 //!
 //! ```text
-//! hearth-chat-testclient --api https://api.example.com/api/v1 --token-file T --state DIR --passcode-file P [--connect ADDR] [--ca FILE] [--kdf-min] <command>
+//! hearth-chat-testclient --api https://api.example.com/api/v1 --token-file T --state DIR [--connect ADDR] [--ca FILE] <command>
 //!   init --address A [--label L] [--key-packages N] [--join]   register this device; the first device of an account makes its
 //!                                                       identity key and publishes the signed list; --join: a further device
 //!                                                       (prints the `approve` line to run on the first device)
@@ -51,7 +51,7 @@ use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::format::safety;
 use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DirectoryEntry, Event, Outgoing};
-use hearth_chat_store::{Context, FileBackend, FileDeviceSecret, KdfParams, LockPolicy, Passcode, PasscodeKind, Rules, Store};
+use hearth_chat_store::{DeviceKey, FileBackend, Store};
 use serde_json::{json, Value};
 
 type Res<T> = Result<T, String>;
@@ -142,35 +142,34 @@ fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
-/// The platform's context: the time and this boot's id (Linux: the kernel's boot_id).
-fn context() -> Context {
-    let boot =
-        std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into());
-    Context { now_ms: now_ms(), boot_session_id: boot, mono_ms: None }
-}
-
-fn read_passcode(path: &Path) -> Res<Passcode> {
-    let text = zeroize::Zeroizing::new(std::fs::read_to_string(path).map_err(|e| format!("passcode file {}: {e}", path.display()))?);
-    let line = text.lines().next().unwrap_or("");
-    let (kind, value) = line.split_once(':').ok_or("the passcode file holds one line: pin:DIGITS, passphrase:TEXT or animals:NAME,...")?;
-    let kind = PasscodeKind::parse(kind).ok_or("the passcode kind is pin, passphrase or animals")?;
-    Passcode::parse(kind, value, &Rules::apps()).map_err(|e| e.to_string())
+/// The test client's device key: 32 random bytes in `<state>/device.key` (mode 0600, made on first use). Format v3 has
+/// no passcode; `--passcode-file` and `--kdf-min` are accepted and ignored so the scripts that pass them keep working.
+fn device_key(dir: &Path) -> Res<DeviceKey> {
+    let p = dir.join("device.key");
+    match std::fs::read(&p) {
+        Ok(b) => DeviceKey::from_slice(&b).map_err(|e| format!("{}: {e}", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let k = hearth_chat_store::generate_device_key().map_err(|e| e.to_string())?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&p)
+                .map_err(|e| format!("{}: {e}", p.display()))?;
+            f.write_all(k.as_bytes()).map_err(|e| e.to_string())?;
+            Ok(k)
+        }
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
 }
 
 const NS: &str = "state";
 
 impl State {
-    fn create(dir: &Path, passcode: &Passcode, kdf: KdfParams, device: Device, address: String) -> Res<Self> {
-        let secret = FileDeviceSecret::open_or_create(&dir.join("device.secret")).map_err(|e| e.to_string())?;
-        let store = Store::create(
-            FileBackend::open(&dir.join("store")).map_err(|e| e.to_string())?,
-            passcode,
-            &secret,
-            kdf,
-            LockPolicy::default(),
-            &context(),
-        )
-        .map_err(|e| e.to_string())?;
+    fn create(dir: &Path, key: &DeviceKey, device: Device, address: String) -> Res<Self> {
+        let store = hearth_chat_store::create_store_with_device_key(dir, key.as_bytes()).map_err(|e| e.to_string())?;
         let st = State { store, device, address, cursor: String::new() };
         st.save_into()
     }
@@ -178,14 +177,12 @@ impl State {
         self.save()?;
         Ok(self)
     }
-    fn load(dir: &Path, passcode: &Passcode) -> Res<Self> {
+    fn load(dir: &Path, key: &DeviceKey) -> Res<Self> {
         let backend = FileBackend::open(&dir.join("store")).map_err(|e| e.to_string())?;
         if !Store::exists(&backend).map_err(|e| e.to_string())? {
             return Err(format!("{}: no store (run init first)", dir.display()));
         }
-        let secret = FileDeviceSecret::open_or_create(&dir.join("device.secret")).map_err(|e| e.to_string())?;
-        let mut store = Store::open(backend).map_err(|e| e.to_string())?;
-        store.unlock(passcode, &secret, &context()).map_err(|e| e.to_string())?;
+        let store = Store::open_with_device_key(backend, key.as_bytes()).map_err(|e| e.to_string())?;
         let dev = store.get(NS, b"device").map_err(|e| e.to_string())?.ok_or("the store has no device")?;
         let device = Device::restore(&dev).map_err(|e| e.to_string())?;
         let meta: Value = serde_json::from_slice(&store.get(NS, b"meta").map_err(|e| e.to_string())?.ok_or("the store has no meta")?)
@@ -545,7 +542,6 @@ fn run(args: Vec<String>) -> Res<i32> {
     let mut passcode_file = None;
     let mut connect = None;
     let mut ca = None;
-    let mut kdf = KdfParams::DEFAULT;
     let mut rest = vec![];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
@@ -553,19 +549,20 @@ fn run(args: Vec<String>) -> Res<i32> {
             "--api" => api_base = it.next(),
             "--token-file" => token_file = it.next(),
             "--state" => state = it.next().map(PathBuf::from),
-            "--passcode-file" => passcode_file = it.next().map(PathBuf::from),
+            "--passcode-file" => passcode_file = it.next().map(PathBuf::from), // ignored since 0.3.0
             "--connect" => connect = it.next(),
             "--ca" => ca = it.next().map(PathBuf::from),
-            "--kdf-min" => kdf = KdfParams::MIN,
+            "--kdf-min" => {}
             _ => rest.push(a),
         }
     }
     let Some(cmd) = rest.first().cloned() else {
-        return Err("usage: hearth-chat-testclient --api URL --token-file FILE --state DIR --passcode-file FILE [--connect ADDR] [--ca FILE] [--kdf-min] <command> ... (see the source's header)".into());
+        return Err("usage: hearth-chat-testclient --api URL --token-file FILE --state DIR [--connect ADDR] [--ca FILE] <command> ... (see the source's header)".into());
     };
     let args = &rest[1..];
     let dir = state.ok_or("--state DIR is required")?;
-    let passcode = read_passcode(&passcode_file.ok_or("--passcode-file FILE is required (the device's state is encrypted)")?)?;
+    let _ = passcode_file;
+    let passcode = device_key(&dir)?;
     let flags = ["--no-commit", "--join", "--mark", "--accept-new-identity"];
     let has = |name: &str| args.iter().any(|a| a == name);
     let opt = |name: &str| -> Option<String> { args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned()) };
@@ -683,7 +680,7 @@ fn run(args: Vec<String>) -> Res<i32> {
             let device = Device::new(&address, &id).map_err(|e| e.to_string())?;
             let kps: Vec<String> = device.key_packages(n, false).map_err(|e| e.to_string())?.iter().map(|k| b64(k)).collect();
             let lr = b64(&device.key_packages(1, true).map_err(|e| e.to_string())?[0]);
-            let mut st = State::create(&dir, &passcode, kdf, device, address)?;
+            let mut st = State::create(&dir, &passcode, device, address)?;
             if has("--join") {
                 // a further device: the account's first device puts it on the signed list
                 let me = vec![st.address.clone()];

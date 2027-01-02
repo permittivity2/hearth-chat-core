@@ -166,7 +166,7 @@ fn two_clients_and_the_store() {
     assert!(!bob2.trust_info("zed@example.com".into()).unwrap().known);
 
     // close and open again, then erase: it answers as a new install
-    s.close().unwrap();
+    s.close_store().unwrap();
     assert!(!s.is_open().unwrap());
     s.open_with_device_key(key.clone()).unwrap();
     assert_eq!(s.load_client().unwrap().unwrap().device_id().unwrap(), bob.device_id().unwrap());

@@ -168,7 +168,10 @@ fn a_slot_added_without_the_data_key_is_tampered() {
     for (k, v) in m.iter_mut() {
         if matches!(k, Value::Text(s) if s == "slots") {
             if let Value::Array(a) = v {
-                a.push(Value::Map(vec![(Value::Text("t".into()), Value::Text("root".into())), (Value::Text("w".into()), Value::Bytes(vec![1; 70]))]));
+                a.push(Value::Map(vec![
+                    (Value::Text("t".into()), Value::Text("root".into())),
+                    (Value::Text("w".into()), Value::Bytes(vec![1; 70])),
+                ]));
             }
         }
     }
@@ -202,7 +205,6 @@ fn an_old_v2_store_is_detected_and_only_wiped() {
     assert_eq!(store_format(&b2).unwrap(), StoreFormat::Old { version: 2 });
     // creating over it is refused; wiping makes room, with no migration
     assert_eq!(Store::create_with_device_key(b2.clone(), &KEY).err(), Some(StoreError::Exists));
-    let mut b2 = b2;
     wipe_local_chat_store(&mut b2).unwrap();
     assert_eq!(store_format(&b2).unwrap(), StoreFormat::Absent);
     assert!(Store::create_with_device_key(b2, &KEY).is_ok());
@@ -237,7 +239,18 @@ fn no_plaintext_canary_in_the_store_bytes_and_the_key_is_nowhere() {
     s.flush().unwrap();
     assert_eq!(search::search(&s, "lunch noon").unwrap().len(), 50);
     let bytes = std::fs::read(dir.join("store")).unwrap();
-    for needle in [CANARY.as_bytes(), b"lunch", b"Lunch crew", b"messages", b"groups", b"identity", b"conversation", b"fts", &[0x42; 64][..], &KEY[..]] {
+    for needle in [
+        CANARY.as_bytes(),
+        b"lunch",
+        b"Lunch crew",
+        b"messages",
+        b"groups",
+        b"identity",
+        b"conversation",
+        b"fts",
+        &[0x42; 64][..],
+        &KEY[..],
+    ] {
         assert!(!contains(&bytes, needle), "{} found in the store file", String::from_utf8_lossy(needle));
     }
     std::fs::remove_dir_all(&dir).unwrap();

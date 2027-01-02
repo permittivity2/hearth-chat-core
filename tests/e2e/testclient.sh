@@ -119,8 +119,8 @@ t bobnew sync; has "text=hello again bob" && ok "bob's new device reads it" || b
 t bob transcript; has "$CANARY" && ok "the canary reached bob (his encrypted transcript)" || bad "transcript"
 if grep -rqa "$CANARY" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "the canary is in a store file"; else ok "the canary is in none of the store files"; fi
 if grep -rqa "Lunch crew" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "a name in clear"; else ok "no name in clear either"; fi
-[ "$(stat -c %a "$W/bob/store")" = 600 ] && [ "$(stat -c %a "$W/bob/device.secret")" = 600 ] && ok "store and device secret are 0600" || bad "modes"
-# a wrong passcode opens nothing
-printf 'pin:000000\n' >"$W/wrong.pass"
-"$BIN" --api "http://127.0.0.1:$PORT/api/v1" --token-file "$W/bob.token" --state "$W/bob" --passcode-file "$W/wrong.pass" show >"$W/o" 2>&1 && bad "a wrong passcode opened the store" || ok "a wrong passcode opens nothing ($(cat "$W/o"))"
+[ "$(stat -c %a "$W/bob/store")" = 600 ] && [ "$(stat -c %a "$W/bob/device.key")" = 600 ] && ok "store and device key are 0600" || bad "modes"
+# another device key opens nothing
+mv "$W/bob/device.key" "$W/bob/device.key.away"; head -c 32 /dev/urandom >"$W/bob/device.key"; chmod 600 "$W/bob/device.key"
+"$BIN" --api "http://127.0.0.1:$PORT/api/v1" --token-file "$W/bob.token" --state "$W/bob" show >"$W/o" 2>&1 && bad "a wrong device key opened the store" || ok "a wrong device key opens nothing ($(cat "$W/o"))"
 exit $fail

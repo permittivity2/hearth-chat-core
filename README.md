@@ -19,11 +19,15 @@ none.** It stores and forwards ciphertext it has no key for (the server's side i
   hands back; each platform keeps its own HTTP stack, sign-in and token refresh.
 - **The format inside the encryption** is specified in [`docs/format-v1.md`](docs/format-v1.md) (revision M1): the
   envelope, padding, message ids, credentials, the key package directory entries, signed device lists and how members
-  are checked against them, leaving, message requests, safety numbers, and the encrypted store on the device.
+  are checked against them, leaving, message requests, safety numbers, and the encrypted store on the device (`docs/format-v3.md`).
 - **What the clients expect of the realm's relay**: [`docs/relay-contract-m1.md`](docs/relay-contract-m1.md).
-- **Encrypted at rest on the device**, by the app itself: `hearth-chat-store` keeps everything under a data key wrapped
-  by the person's passcode (Argon2id) and a device-bound secret, with the app lock (unlock windows, the restart rule,
-  delays, an optional wipe).
+- **Encrypted at rest on the device**, by the app itself, with nothing to type (0.3.0, the Vault model):
+  `hearth-chat-store` keeps everything under a random data key that is wrapped by a **device key**, 32 random bytes the
+  device keeps in its secure hardware (Android Keystore, iOS Keychain, a non-extractable key in the browser, the
+  terminal's keyring -- or, on a machine without one, a file of mode 0600). Holding the device key opens the store; a copy
+  of the store without it opens nothing. There is no passcode, no unlock window and no lock in the core: the phone app's
+  Entry Code is the app's own gate, and the optional **Vault** (four words, a root key, history that survives losing every
+  device) is a separate, later layer. The format is [`docs/format-v3.md`](docs/format-v3.md).
 
 ## The security promise, and its limits
 
@@ -36,22 +40,17 @@ What it promises (`docs/format-v1.md` sections 1, 7, 8 and 12):
 - **A lying server can delay or drop messages; it cannot add a member unnoticed.** Every commit's membership claim is
   checked against the commit itself, and every member's device against its account's signed device list (ghost,
   stale, forked and forged lists are refused). Safety numbers let two people compare what they see.
-- **On the device**, a copy of the store **without** the device-bound secret is useless, however weak the passcode.
+- **On the device**, a copy of the store **without** the device key is useless (a cloud backup of the files, a copied disk).
 
-What it does not promise (`docs/format-v1.md` 12.4, `docs/mobile-bindings.md` "The lock"):
+What it does not promise (`docs/format-v3.md` section 1, `docs/mobile-bindings.md` "The device key"):
 
-- Whoever holds **both** the store file and the device secret -- on the terminal client the two files of one
-  directory (any backup of the home directory), in the browser any script of the origin, on a phone root or a forensic
-  tool that can call the app's Keystore/Keychain key -- is stopped **only by the passcode**, guessed **offline at
-  Argon2id speed**: a 6-digit PIN would be 10^6 guesses, hours, which is why since 0.2.0 there is no PIN: the passcode is four random words Hearth generates (51.7 bits, Argon2id 256 MiB). On the terminal and in the browser; on a
-  phone, bind the unlock to the person's presence (the two-step calls with a biometric-bound key).
-- The **failed-attempt counters, the delays and the wipe are advisory**: guards against guessing through the app's own
-  screen. Since 0.1.2 they sit under a MAC keyed by the device secret (an edit without it is detected), but whoever
-  holds the device secret can rewrite them, and in the browser (no monotonic clock) moving the clock ends a delay.
-- Without a platform rollback floor (the terminal client, the browser), a consistent older copy of the whole store
-  file is not detected.
-- The cached unlock (daily/weekly windows) is a convenience against a casual user of the same device, not against
-  root on a running device; a memory dump of a running, unlocked process is out of scope.
+- Whoever holds **both** the store and the device key -- on the terminal client on a machine without a keyring the key
+  file sits beside the store (any backup of the home directory takes both: it protects against little beyond file
+  permissions), in the browser any script of the origin, on a phone root or a forensic tool that can call the app's
+  Keystore/Keychain key -- can read it. There is nothing to guess and nothing to delay: the key is the lock.
+- A consistent older copy of the whole store file, put back while no process runs, is not detected (a platform may keep
+  a floor of its own).
+- A memory dump of a running process is out of scope.
 - Metadata (above) is visible to the realm's server by design.
 
 ## Crates
@@ -60,8 +59,8 @@ What it does not promise (`docs/format-v1.md` 12.4, `docs/mobile-bindings.md` "T
 |---|---|
 | `hearth-chat-format` | the CBOR envelope, padding to size buckets, message ids, credential identities, device lists, safety numbers; no crypto beyond hashing |
 | `hearth-chat-core` | a device's MLS state (key packages, groups up to 50 people, add/remove/update commits, leaving by proposal, Welcomes, messages, names, message requests, saved state), the sync engine (a `chat-changes` page in, events out; the server's membership claims checked against each commit), the account identity key, its signed device list and the trust store every member is checked against, safety numbers |
-| `hearth-chat-store` | the encrypted store on the device: a `Backend` trait (file, memory, a journal for IndexedDB), XChaCha20-Poly1305 values under blinded names, the data key wrapped by Argon2id(passcode) + a `DeviceSecret`, the lock (windows, boot session, delays, wipe), passcodes (four generated words from the EFF list, 10 animals, a strong passphrase; no PIN by default) with a strength estimate, the recovery sheet's content, an encrypted search index |
-| `hearth-chat-ffi` | the phone apps' core (UniFFI 0.33.0): `ChatClient`, `ChatStore` over a file, the `DeviceSecret` and `BootIdProvider` callbacks the apps implement; Kotlin in an `.aar` (arm64-v8a, x86_64, armeabi-v7a), Swift in an XCFramework + Swift package ([`docs/mobile-bindings.md`](docs/mobile-bindings.md)) |
+| `hearth-chat-store` | the encrypted store on the device: a `Backend` trait (file, memory, a journal for IndexedDB), XChaCha20-Poly1305 values under blinded names, the data key wrapped by a 32-byte **device key** (format v3: no passcode, no lock; a header of wrap slots with a second, optional slot reserved for the Vault's root key), an old words-locked store detected and only wiped, the four generated words, the strict rule, the recovery sheet's content and `KdfParams`/`stretch` kept for the Vault's enrolment, an encrypted search index |
+| `hearth-chat-ffi` | the phone apps' core (UniFFI 0.33.0): `ChatClient`, `ChatStore` over a file opened with a device key the app keeps (`generateDeviceKey`); Kotlin in an `.aar` (arm64-v8a, x86_64, armeabi-v7a), Swift in an XCFramework + Swift package ([`docs/mobile-bindings.md`](docs/mobile-bindings.md)) |
 | `hearth-chat-wasm` | the browser build (wasm-bindgen): `ChatClient` and `ChatStore`, JSON in the realm's wire shapes in and out; tested in Node and headless Firefox (`tests/wasm/`) |
 | `hearth-chat-cli` | `hearth-chat`, the terminal client (a Debian package; hearth-cli's `chat` commands drive it; `hearth-chat(1)`) |
 | `hearth-chat-testclient` | one device on the command line, over the realm's API, its state in the encrypted store: tests and CI |

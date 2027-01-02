@@ -38,7 +38,8 @@ Description: Hearth Chat client for the terminal (end-to-end encrypted)
  hearth-chat is the command-line client of Hearth Chat, the end-to-end
  encrypted chat of a Hearth realm (MLS, RFC 9420, through hearth-chat-core).
  The realm's server only ever holds ciphertext. The device's state is kept in
- a store encrypted under a passcode and a device secret, with an app lock.
+ a store encrypted under a device key that setup makes and keeps in the
+ keyring (or a 0600 file); nothing is typed.
  .
  hearth-cli's chat commands (package python3-hearth-chat) drive it; it also
  runs on its own. Alpha software.

@@ -1,9 +1,9 @@
 // The scenario the WASM module must pass, with web APIs only (crypto.subtle, atob): run by tests/wasm/node.mjs in Node
 // and by tests/wasm/browser.html in headless Firefox. `w` is the wasm-bindgen module, `say` prints a line.
-// Two accounts' devices, each a ChatClient over its own encrypted ChatStore whose device secret is a NON-EXTRACTABLE
-// WebCrypto HMAC key, talking through the relay stub (the M1 contract): register, publish identities, upload key
-// packages, create, join, send and receive both ways, a reply and a name, then a page reload (the store from its
-// IndexedDB records, unlocked with the passcode and the device key) and one more message. Checks: the canary reaches
+// Two accounts' devices, each a ChatClient over its own encrypted ChatStore (format v3: locked by a 32-byte device key,
+// nothing typed; the page keeps the key wrapped by a NON-EXTRACTABLE WebCrypto key), talking through the relay stub (the
+// M1 contract): register, publish identities, upload key packages, create, join, send and receive both ways, a reply and
+// a name, then a page reload (the store from its IndexedDB records, opened with the device key) and one more message. Checks: the canary reaches
 // the clients and is in none of the relay's bytes nor in the stores' records.
 
 import { createRelay } from '../relay-stub/relay.mjs';
@@ -22,19 +22,19 @@ const api = (who, dev, method, p, body) => {
   return r.body;
 };
 const now = () => Date.now();
-const BOOT = 'node-test-boot-1';
 
-// a device: a non-extractable HMAC key (the WebCrypto device secret), a store, a client
-async function device(address, passcode) {
-  const key = await subtle.generateKey({ name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  check(key.extractable === false, `${address}: the device key is not extractable`);
-  const mix = async (challenge) => new Uint8Array(await subtle.sign('HMAC', key, challenge));
+// a device: a device key wrapped by a non-extractable AES-GCM key (how the page keeps it), a store, a client
+async function device(address) {
+  const wrapKey = await subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  check(wrapKey.extractable === false, `${address}: the wrapping key is not extractable`);
+  const deviceKey = w.generate_device_key();
+  check(deviceKey.length === 32, `${address}: a device key is 32 random bytes`);
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const wrapped = new Uint8Array(await subtle.encrypt({ name: 'AES-GCM', iv }, wrapKey, deviceKey)); // what the page keeps
+  const unwrap = async () => new Uint8Array(await subtle.decrypt({ name: 'AES-GCM', iv }, wrapKey, wrapped));
   const store = w.ChatStore.load('[]');
-  // 0.1.2: the device key's answer to the counter challenge keys the lock counters' MAC (once per page load)
-  const counterKey = await mix(w.counter_challenge());
-  store.set_counter_key(counterKey, now(), BOOT);
-  const ch = store.begin_create('words', passcode, 'every-open', 0);
-  store.finish_create(await mix(ch), now(), BOOT);
+  check(store.format() === 'absent', `${address}: no store yet`);
+  store.create_with_device_key(await unwrap());
   const { device_id } = api(address, null, 'POST', '/chat/devices', { label: 'node', kind: 'web' });
   const client = new w.ChatClient(address, device_id);
   api(address, device_id, 'PUT', '/chat/identity', JSON.parse(client.create_identity('web', 'node', now())));
@@ -47,7 +47,7 @@ async function device(address, passcode) {
     for (const [n, v] of changes) { if (v === null) idb.delete(n); else idb.set(n, v); }
   };
   persist();
-  return { address, device_id, client, store, mix, counterKey, idb, persist, passcode, read: [] };
+  return { address, device_id, client, store, unwrap, idb, persist, read: [] };
 }
 
 function trust(d, addresses) {
@@ -69,8 +69,8 @@ function sync(d) {
 
 const t0 = Date.now();
 check(w.self_test() === 'ok', `the module's self test (core ${w.core_version()})`);
-const ann = await device('ann@example.com', 'abacus zoning hurry mango');
-const bob = await device('bob@example.com', 'abdomen zoom hurry mango');
+const ann = await device('ann@example.com');
+const bob = await device('bob@example.com');
 
 // ann starts a conversation with bob
 trust(ann, ['bob@example.com', 'ann@example.com']);
@@ -99,29 +99,28 @@ check(JSON.parse(ann.client.conversations())[0].name === 'Lunch crew', 'the conv
 check(ann.client.safety_number('bob@example.com') === bob.client.safety_number('ann@example.com'), 'both see the same safety number');
 check(JSON.parse(bob.store.search('hello')).length === 1, 'bob\'s search index finds the message (on the device)');
 
-// a page reload for bob: the store from IndexedDB's records, locked; the passcode and the device key open it
+// a page reload for bob: the store from IndexedDB's records; the device key opens it, nothing is typed
 const records = JSON.stringify([...bob.idb]);
 const store2 = w.ChatStore.load(records);
-check(store2.is_locked(), 'reloaded: the store is locked');
-store2.set_counter_key(bob.counterKey, now(), BOOT);
-check(JSON.parse(store2.status(now(), BOOT)).counters_verified === true, 'the lock counters are checked against their MAC (0.1.2)');
-let threw = false;
-try { const ch = store2.begin_unlock('words', 'abacus zoning hurry mango', now(), BOOT); store2.finish_unlock(await bob.mix(ch), now(), BOOT); } catch { threw = true; }
-check(threw, 'a wrong passcode does not open it');
-const ch = store2.begin_unlock('words', bob.passcode, now(), BOOT);
-store2.finish_unlock(await bob.mix(ch), now(), BOOT);
+check(store2.format() === 'current' && !store2.is_open(), 'reloaded: a v3 store that is not open yet');
+let threw = '';
+try { store2.open_with_device_key(w.generate_device_key()); } catch (e) { threw = String(e); }
+check(threw.includes('does not open'), 'another key does not open it, and says so plainly');
+store2.open_with_device_key(await bob.unwrap());
 const bob2 = { ...bob, client: store2.load_client(), store: store2 };
 check(bob2.client.device_id() === bob.device_id, 'the device came back from the encrypted store');
 const s4 = JSON.parse(ann.client.send_text(gid, 'after the reload', undefined, now()));
 api(ann.address, ann.device_id, 'POST', `/chat/conversations/${gid}/messages`, s4);
 sync(bob2);
 check(bob2.read.includes('after the reload'), 'bob reads after the reload');
-store2.lock();
-check(store2.is_locked(), 'locked again');
+store2.close();
+check(!store2.is_open(), 'closed: the keys are out of memory');
+const closed = JSON.parse(store2.take_changes());
+for (const [n, v] of closed.changes) { if (v === null) bob.idb.delete(n); else bob.idb.set(n, v); }
+store2.open_with_device_key(await bob.unwrap());
 
 // verified: kept in the client's own state (no side store)
 bob2.client.set_verified('ann@example.com', true);
-store2.finish_unlock(await bob.mix(store2.begin_unlock('words', bob.passcode, now(), BOOT)), now(), BOOT);
 store2.save_client(bob2.client);
 check(store2.load_client().is_verified('ann@example.com') && JSON.parse(bob2.client.trust_info('ann@example.com')).verified === true,
   'the verified mark is kept in the client state');
@@ -150,47 +149,22 @@ api(bob.address, bob.device_id, 'POST', `/chat/conversations/${gid}/messages`, s
 sync(bob2); sync(ann);
 check(bob2.read.includes('welcome back') && ann.read.includes('glad to be back'), 'messages flow both ways after the re-add');
 
-// the passcode changed in place (three calls around the two device-key signatures), the window, lock_hard
-const c1 = store2.begin_change_passcode('words', bob.passcode, 'words', 'acorn zoom hurry mango', now(), BOOT);
-const c2 = store2.continue_change_passcode(await bob.mix(c1), now(), BOOT);
-store2.finish_change_passcode(await bob.mix(c2));
-store2.set_policy('daily', 0);
-store2.lock();
-let refused = false;
-try { store2.finish_unlock(await bob.mix(store2.begin_unlock('words', bob.passcode, now(), BOOT)), now(), BOOT); } catch { refused = true; }
-check(refused, 'the old passcode no longer opens the store');
-store2.finish_unlock(await bob.mix(store2.begin_unlock('words', 'acorn zoom hurry mango', now(), BOOT)), now(), BOOT);
-store2.cache_unlock(await bob.mix(store2.session_challenge(now(), BOOT)), now(), BOOT);
-check(store2.load_client().device_id() === bob.device_id, 'the new passcode opens it, the data kept');
-store2.lock();
-check(JSON.parse(store2.status(now(), BOOT)).resumable === true, 'daily: a reopen in this session may resume');
-// 0.1.2 (fable-1 F1): a reload resumes only with the session secret the page kept in sessionStorage; the IndexedDB
-// records and the device key alone do not (they are what a copy of the browser profile holds)
-const sessionSecret = store2.session_secret();
-const persisted = JSON.parse(store2.take_changes());
-for (const [n, v] of persisted.changes) { if (v === null) bob.idb.delete(n); else bob.idb.set(n, v); }
-const b64s = btoa(String.fromCharCode(...sessionSecret));
-check(![...bob.idb].some(([, v]) => v === b64s || atob(v).includes(atob(b64s))), 'the session secret is in none of the IndexedDB records');
-const store3 = w.ChatStore.load(JSON.stringify([...bob.idb]));
-store3.set_counter_key(bob.counterKey, now(), BOOT);
-check(JSON.parse(store3.status(now(), BOOT)).resumable === false, 'reloaded without the session secret: nothing to resume');
-let noResume = false;
-try { store3.finish_resume(await bob.mix(store3.resume_challenge(now(), BOOT)), now(), BOOT); } catch { noResume = true; }
-check(noResume, 'the records and the device key alone do not open it inside the window');
-const store4 = w.ChatStore.load(JSON.stringify([...bob.idb]));
-store4.set_counter_key(bob.counterKey, now(), BOOT);
-store4.set_session_secret(sessionSecret);
-store4.finish_resume(await bob.mix(store4.resume_challenge(now(), BOOT)), now(), BOOT);
-check(!store4.is_locked() && store4.load_client().device_id() === bob.device_id, 'with the page\'s session secret the reload resumes');
-store2.lock_hard();
-check(JSON.parse(store2.status(now(), BOOT)).resumable === false, 'lock_hard: a reload needs the passcode again');
+// an old (words-locked alpha) store is named and only wiped, never migrated
+const oldHeader = btoa(String.fromCharCode(0xa1, 0x61, 0x76, 0x02)); // {"v": 2}
+const oldStore = w.ChatStore.load(JSON.stringify([['header', oldHeader]]));
+check(oldStore.format() === 'old' && oldStore.is_old_format(), 'a v2 store is recognised as old');
+let oldErr = '';
+try { oldStore.open_with_device_key(await bob.unwrap()); } catch (e) { oldErr = String(e); }
+check(oldErr.includes('wipe it and set chat up again'), 'and refused with a plain sentence');
+oldStore.wipe_old();
+check(JSON.parse(oldStore.take_changes()).cleared === true && oldStore.format() === 'absent', 'wiping it clears the page\'s records');
 
 // a device of ann's account the relay holds but her signed list does not name (left over from an earlier setup):
 // a new chat with ann skips it; ann's client finds it among the relay's devices and removes it
 const oldAnn = api(ann.address, null, 'POST', '/chat/devices', { label: 'old', kind: 'web' }).device_id;
 const oldClient = new w.ChatClient(ann.address, oldAnn);
 api(ann.address, oldAnn, 'POST', '/chat/keypackages', JSON.parse(oldClient.key_packages_body(1)));
-const dan = await device('dan@example.com', 'acid zoom hurry mango');
+const dan = await device('dan@example.com');
 trust(dan, ['ann@example.com']);
 const claim3 = api(dan.address, dan.device_id, 'POST', '/chat/keypackages/claim', { addresses: ['ann@example.com'] });
 const c3 = JSON.parse(dan.client.create_conversation(JSON.stringify(claim3)));

@@ -21,7 +21,9 @@ use hearth_chat_core::format::devicelist::SignedDeviceList;
 use hearth_chat_core::format::envelope::{Body, Envelope};
 use hearth_chat_core::format::ids::MessageId;
 use hearth_chat_core::{ChangeItem, ChangeKind, CoreError, Device, DirectoryEntry, Event, ListUpdate, Outgoing};
-use hearth_chat_store::{search, JournalBackend, KdfParams, Passcode, PasscodeKind, Rules, Store, StoreFormat};
+use hearth_chat_store::{search, JournalBackend, KdfParams, Rules, Store, StoreFormat};
+#[cfg(test)]
+use hearth_chat_store::{Passcode, PasscodeKind};
 use serde_json::{json, Value};
 
 #[cfg(target_arch = "wasm32")]

@@ -2,10 +2,10 @@
 # hearth-chat (the shipped terminal client) end to end against the relay stub (tests/relay-stub/relay.mjs, in memory,
 # plain HTTP on loopback). The hearth repo's sandbox script runs the same against a real realm through hearth-cli.
 #   tests/e2e/hearth-chat.sh [path/to/hearth-chat] [path/to/hearth-chat built with --features test-hooks]
-# Checks: setup with each passcode kind, a message request accepted, text both ways from standard input, read and the
-# unread counts, a second device approved, a group of three, a leave, the safety numbers equal, the app lock (a wrong
-# passcode, the daily window resumed without the passcode, `lock`, the restart rule with another boot id), serve's JSON
-# lines, the files' modes, and the canary on the clients but in none of their files. With a test-hooks build also: a
+# Checks: setup that asks nothing (format v3: the device key is made and kept, in the keyring when secret-tool works, else
+# a 0600 file), a message request accepted, text both ways from standard input, read and the unread counts, a second
+# device approved, a group of three, a leave, the safety numbers equal, the old lock commands answering a note, serve's
+# JSON lines, the files' modes, and the canary on the clients but in none of their files. With a test-hooks build also: a
 # send and an add killed between the save and the post, recovered by the next run (0.1.2).
 set -u
 BIN=${1:-target/release/hearth-chat}
@@ -27,7 +27,7 @@ for _ in $(seq 1 50); do grep -q 'relay stub' "$W/relay.log" 2>/dev/null && brea
 mk() { # name address passcode-line
   printf '%s' "$2" >"$W/$1.token"; printf '%s\n' "$3" >"$W/$1.pass"; chmod 600 "$W/$1.token" "$W/$1.pass"; echo "$2" >"$W/$1.addr"
 }
-# hc NAME ARGS...: the device's data dir, the token on fd 3, the passcode from its 0600 file, JSON lines
+# hc NAME ARGS...: the device's data dir, the token on fd 3, JSON lines (the passcode options are accepted and ignored since 0.3.0)
 hc() { local n=$1; shift; "$BIN" --json --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account "$(cat "$W/$n.addr")" --data-dir "$W/$n" --token-fd 3 --passcode-file "$W/$n.pass" --kdf-min "$@" 3<"$W/$n.token"; }
 t() { hc "$@" >"$W/o" 2>&1; }
 has() { grep -qE -- "$1" "$W/o"; }
@@ -39,9 +39,9 @@ mk bob bob@example.com 'passphrase:correct horse battery staple'
 mk bob2 bob@example.com 'animals:dog,cat,gerbil,hamster,monkey,elephant,giraffe,penguin,badger,lion'
 mk cat cat@example.com 'words:abdomen zoom hurry mango'
 
-t ann setup --label laptop --window every-open; has '"type":"device"' && ok "ann's terminal is set up (four words)" || bad "ann setup: $(cat "$W/o")"
+t ann setup --label laptop --window every-open; has '"type":"device"' && ok "ann's terminal is set up (nothing typed)" || bad "ann setup: $(cat "$W/o")"
 hc bob setup --label phone >/dev/null; hc cat setup >/dev/null
-t cat status; jhas '.window=="every-open"' && ok "the unlock window defaults to every open" || bad "default window: $(cat "$W/o")"
+t cat status; jhas '.format==3 and (.device_key=="file" or .device_key=="keyring") and .old_format==false' && ok "status: format v3, the device key kept (keyring or file)" || bad "status: $(cat "$W/o")"
 "$BIN" --version | grep -q '^hearth-chat ' && ok "--version" || bad "--version"
 
 G=$(hc ann new bob@example.com --name "Lunch crew" | sed -n 's/.*"type":"conversation","conversation":"\([^"]*\)".*/\1/p' | head -1)
@@ -78,38 +78,27 @@ A=$(hc ann verify bob@example.com | sed -n 's/.*"number":"\([0-9]*\)".*/\1/p')
 B=$(hc bob verify ann@example.com --mark | sed -n 's/.*"number":"\([0-9]*\)".*/\1/p')
 [ -n "$A" ] && [ "$A" = "$B" ] && ok "the safety number is the same on both sides" || bad "safety: '$A' vs '$B'"
 
-# the app lock
-printf 'words:abacus abdomen zoom hurry\n' >"$W/wrong.pass"; chmod 600 "$W/wrong.pass"
-"$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" --passcode-file "$W/wrong.pass" unlock >"$W/o" 2>&1; c=$?
-[ $c = 3 ] && has 'wrong passcode' && ok "a wrong passcode: exit 3, the store's words" || bad "wrong passcode: $c $(cat "$W/o")"
-chmod 644 "$W/wrong.pass"; "$BIN" --realm example.com --account ann@example.com --data-dir "$W/ann" --passcode-file "$W/wrong.pass" status >"$W/o" 2>&1
-grep -q '' "$W/o"; "$BIN" --realm example.com --account ann@example.com --data-dir "$W/ann" --passcode-file "$W/wrong.pass" unlock >"$W/o" 2>&1
-has 'chmod 600' && ok "a passcode file others can read is refused" || bad "mode check: $(cat "$W/o")"
-t ann lock-settings --window daily --wipe-after 8; jhas '.window=="daily" and .wipe_after==8' && ok "lock-settings: daily, wipe after 8" || bad "lock-settings: $(cat "$W/o")"
-t ann unlock; has '"type":"unlocked"' || bad "unlock"
-# within the window and this boot: no passcode needed (none given, no terminal)
-"$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" --api "http://127.0.0.1:$PORT/api/v1" --token-fd 3 ls --offline 3<"$W/ann.token" </dev/null >"$W/o" 2>&1
-has "\"conversation\":\"$G\"" && ok "within the window the store opens without the passcode" || bad "resume: $(cat "$W/o")"
-if [ -n "$HOOKS" ]; then
-  echo "another-boot-$RANDOM" >"$W/boot"
-  HEARTH_CHAT_TEST_BOOT_ID_FILE="$W/boot" setsid "$HOOKS" --json --realm example.com --account ann@example.com --data-dir "$W/ann" status >"$W/o" 2>&1 </dev/null
-  has '"resumable":false' && ok "after a restart (another boot id) the cached unlock is not resumable" || bad "restart status: $(cat "$W/o")"
-  HEARTH_CHAT_TEST_BOOT_ID_FILE="$W/boot" setsid "$HOOKS" --json --realm example.com --account ann@example.com --data-dir "$W/ann" ls --offline >"$W/o" 2>&1 </dev/null; c=$?
-  [ $c = 3 ] && ok "after a restart the passcode is required (exit 3)" || bad "restart rule: $c $(cat "$W/o")"
-  "$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" status >"$W/o" 2>&1
-  has '"resumable":false' && ok "and the old boot's cached unlock is deleted, not kept for later" || bad "cached unlock kept: $(cat "$W/o")"
-  hc ann unlock >/dev/null
+# the device key: nothing typed; the old lock commands answer a note and exit 0
+for c in unlock lock lock-settings passcode-change; do
+  setsid "$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" "$c" </dev/null >"$W/o" 2>&1; rc=$?
+  [ $rc = 0 ] && has '"type":"deprecated"' && ok "$c: a note, exit 0 (gone with the lock)" || bad "$c: $rc $(cat "$W/o")"
+done
+setsid "$BIN" --json --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account ann@example.com --data-dir "$W/ann" --token-fd 3 ls --offline 3<"$W/ann.token" </dev/null >"$W/o" 2>&1
+has "\"conversation\":\"$G\"" && ok "the store opens with no prompt and no terminal" || bad "open: $(cat "$W/o")"
+if [ -f "$W/ann/device.key" ]; then
+  [ "$(stat -c %a "$W/ann/device.key")" = 600 ] && ok "the key file is 0600" || bad "device.key mode"
+  mv "$W/ann/device.key" "$W/ann/device.key.away"
+  setsid "$BIN" --json --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account ann@example.com --data-dir "$W/ann" --token-fd 3 ls --offline 3<"$W/ann.token" </dev/null >"$W/o" 2>&1; c=$?
+  [ $c = 3 ] && has 'chat key is not in the keyring' && ok "a lost key file: exit 3, plain words" || bad "lost key: $c $(cat "$W/o")"
+  mv "$W/ann/device.key.away" "$W/ann/device.key"
 fi
-t ann lock; has '"type":"locked"' || bad "lock"
-setsid "$BIN" --json --realm example.com --account ann@example.com --data-dir "$W/ann" ls --offline </dev/null >"$W/o" 2>&1; c=$?
-[ $c = 3 ] && ok "after lock the passcode is needed again" || bad "lock: $c $(cat "$W/o")"
 
 # serve: JSON lines in and out
 { printf '{"op":"token","token":"bob@example.com"}\n{"id":1,"op":"cmd","args":["ls","--offline"]}\n'
   printf '{"id":2,"op":"cmd","args":["send","%s"],"text":"from serve %s"}\n{"id":3,"op":"lock"}\n{"id":4,"op":"cmd","args":["ls","--offline"]}\n{"op":"quit"}\n' "$G" "$CANARY"
 } | setsid "$BIN" --api "http://127.0.0.1:$PORT/api/v1" --realm example.com --account bob@example.com --data-dir "$W/bob" --passcode-file "$W/bob.pass" --kdf-min serve >"$W/o" 2>&1
 has '"type":"ready"' && jhas '.id==1 and .type=="done"' && jhas '.id==2 and .type=="sent"' && ok "serve: ls and send by JSON lines" || bad "serve: $(cat "$W/o")"
-jhas '.id==4 and .type=="error" and .reason=="locked"' && ok "serve: a command after lock is refused as locked" || bad "serve lock: $(cat "$W/o")"
+jhas '.id==3 and .type=="deprecated"' && jhas '.id==4 and .type=="done"' && ok "serve: lock is a note and nothing is locked" || bad "serve lock: $(cat "$W/o")"
 t ann unlock; t ann read "$G" --since 3; has "from serve $CANARY" && ok "ann reads what serve sent" || bad "serve's message: $(cat "$W/o")"
 
 # a crash between the save and the post (0.1.2, fable-1 F6): the moved state and the exact post are saved first, the
@@ -141,7 +130,7 @@ echo "x" | HEARTH_CHAT_NO_ALPHA_NOTICE=1 "$BIN" --api "http://127.0.0.1:$PORT/ap
 grep -qF "alpha software" "$W/e" && bad "the env var did not silence it" || ok "HEARTH_CHAT_NO_ALPHA_NOTICE=1 silences it"
 mk dan dan@example.com 'words:acid zoom hurry mango'
 HEARTH_CHAT_NO_ALPHA_NOTICE=1 hc dan setup 2>"$W/e" >/dev/null
-grep -qF "the server cannot recover them" "$W/e" && grep -qF "No external security review" "$W/e" && grep -qF "end-to-end encrypted" "$W/e" && ok "setup explains the alpha (even with the env var)" || bad "setup text: $(cat "$W/e")"
+grep -qF "only ever holds ciphertext" "$W/e" && grep -qF "No external security review" "$W/e" && grep -qF "end-to-end encrypted" "$W/e" && ok "setup explains the alpha (even with the env var)" || bad "setup text: $(cat "$W/e")"
 
 # setting chat up again (0.1.1, format-v1 8.5). A device registered but not on its account's signed list (cat's
 # tablet waiting for approval) is left out of a new chat, said in one line, never fatal:
@@ -177,7 +166,5 @@ t eve new fay@example.com; c=$?
 # no plaintext in any file of the devices; modes
 if grep -rqa "$CANARY" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "the canary is in a file"; else ok "the canary is in none of the devices' files"; fi
 if grep -rqa "Lunch crew" "$W"/ann "$W"/bob "$W"/bob2 "$W"/cat; then bad "a name in clear"; else ok "no conversation name in clear"; fi
-[ "$(stat -c %a "$W/bob/store")" = 600 ] && [ "$(stat -c %a "$W/bob/device.secret")" = 600 ] && [ "$(stat -c %a "$W/bob")" = 700 ] && ok "store/device.secret 0600, the directory 0700" || bad "modes"
-# the daily window's session secret lives in the kernel's user keyring: a hard lock takes it out again
-hc ann lock >/dev/null 2>&1
+[ "$(stat -c %a "$W/bob/store")" = 600 ] && [ "$(stat -c %a "$W/bob")" = 700 ] && { [ ! -f "$W/bob/device.key" ] || [ "$(stat -c %a "$W/bob/device.key")" = 600 ]; } && ok "store 0600, device.key (if any) 0600, the directory 0700" || bad "modes"
 exit $fail

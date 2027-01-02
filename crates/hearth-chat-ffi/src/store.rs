@@ -144,8 +144,9 @@ impl ChatStore {
         r
     }
 
-    /// Close the store in memory (the keys are zeroed); the file stays. Open it again with the device key.
-    pub fn close(&self) -> Res<()> {
+    /// Close the store in memory (the keys are zeroed); the file stays. Open it again with the device key. (Not named
+    /// `close`: UniFFI's Kotlin objects already have a `close()` that frees the object.)
+    pub fn close_store(&self) -> Res<()> {
         self.with(|st| {
             if let Some(s) = st.store.as_mut() {
                 s.flush()?;

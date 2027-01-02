@@ -2,15 +2,15 @@
 //!
 //! ```text
 //! ${XDG_DATA_HOME:-~/.local/share}/hearth-chat/<base_domain>/<account>/     0700
-//!     store          hearth-chat-store: every record encrypted (MLS state, identity key, trust store, messages, cursor)  0600
-//!     device.secret  the device-bound secret (32 random bytes) mixed into the store's key                                0600
-//!     lock           the advisory lock one process at a time holds while it changes the store                             0600
-//!     lock.stamp     written by `hearth-chat lock`: a running `serve` locks itself when it sees a newer one               0600
+//!     store          hearth-chat-store v3: every record encrypted (MLS state, identity key, trust store, messages, cursor)  0600
+//!     device.key     the device key, ONLY on a machine without a keyring (else it is in the OS keyring)                    0600
+//!     reset_epoch    the realm's reset epoch at setup (plain text)                                                          0600
+//!     lock           the advisory lock one process at a time holds while it changes the store                               0600
 //! ```
 //!
-//! The cached unlock of a daily / weekly window needs a session secret that is in none of these files: it lives in the
-//! kernel's user keyring (`keyring.rs`) and dies with the boot. `device.secret` is only as private as the home
-//! directory: a copy of the directory is stopped by the passcode alone, guessed offline -- use a passphrase here.
+//! The store is locked by the **device key** (`keyring.rs`): nothing is typed, there is no lock state, no unlock window
+//! and no wrong-try counter. Holding the key opens the store. With the key in a file, a copy of the directory is not
+//! stopped by anything (the key sits beside the store): the file fallback protects against little beyond permissions.
 //!
 //! **One writer at a time.** Every change runs under `flock(lock)`; a long-running process (`serve`, `read --follow`)
 //! holds it only while it works, and reads the store again first when another process wrote it since
@@ -25,41 +25,14 @@ use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use crate::keyring::KernelKeyring;
 use hearth_chat_core::Device;
-use hearth_chat_store::{Context, FileBackend, FileDeviceSecret, KdfParams, LockPolicy, Passcode, Store, StoreError};
+use hearth_chat_store::{DeviceKey, FileBackend, Store, StoreError, StoreFormat};
 use serde_json::{json, Value};
 
 pub type Res<T> = Result<T, String>;
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-/// This boot's id: the kernel's (changes at every restart: the restart rule binds a cached unlock to it).
-pub fn boot_id() -> String {
-    #[cfg(feature = "test-hooks")]
-    if let Ok(p) = std::env::var("HEARTH_CHAT_TEST_BOOT_ID_FILE") {
-        if let Ok(s) = std::fs::read_to_string(p) {
-            return s.trim().to_string();
-        }
-    }
-    std::fs::read_to_string("/proc/sys/kernel/random/boot_id").map(|s| s.trim().to_string()).unwrap_or_else(|_| "unknown".into())
-}
-
-/// The time since boot (CLOCK_BOOTTIME: counts suspended time too, and nobody can set it): the store measures the delays
-/// between passcode attempts on it, so a wall clock moved forward does not end one.
-pub fn mono_ms() -> Option<u64> {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    // SAFETY: clock_gettime writes the timespec we own
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
-        return None;
-    }
-    Some(ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000)
-}
-
-pub fn context() -> Context {
-    Context { now_ms: now_ms(), boot_session_id: boot_id(), mono_ms: mono_ms() }
 }
 
 /// The profile's directory, made 0700 (each level hearth-chat makes).
@@ -171,14 +144,13 @@ pub struct State {
     pub cursor: String,
     pub kp_checked_ms: u64,
     seen: Option<(i64, i64, u64)>,
-    unlocked_at: u64,
 }
 
 pub fn store_path(dir: &Path) -> PathBuf {
-    dir.join("store")
+    dir.join(hearth_chat_store::STORE_FILE)
 }
 
-/// The file beside the store that records the realm's reset epoch at setup (plain text, readable while locked).
+/// The file beside the store that records the realm's reset epoch at setup (plain text).
 pub const EPOCH_FILE: &str = "reset_epoch";
 
 pub fn write_epoch(dir: &Path, epoch: u64) -> Res<()> {
@@ -190,33 +162,20 @@ pub fn read_epoch(dir: &Path) -> Option<u64> {
     std::fs::read_to_string(dir.join(EPOCH_FILE)).ok()?.trim().parse().ok()
 }
 
-pub fn exists(dir: &Path) -> Res<bool> {
-    let b = FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?;
-    Store::exists(&b).map_err(|e| e.to_string())
+/// What the profile directory holds (the header's version only; nothing is decrypted).
+pub fn format(dir: &Path) -> Res<StoreFormat> {
+    hearth_chat_store::store_format_in_dir(dir).map_err(|e| e.to_string())
 }
 
-pub fn secret(dir: &Path) -> Res<FileDeviceSecret> {
-    let p = dir.join("device.secret");
-    if p.exists() {
-        crate::tty::private_file(&p)?;
-    }
-    FileDeviceSecret::open_or_create(&p).map_err(|e| e.to_string())
+/// A store of any format is here.
+pub fn exists(dir: &Path) -> Res<bool> {
+    Ok(format(dir)? != StoreFormat::Absent)
 }
 
 impl State {
-    /// A new store for a new device (first use: the passcode is set here).
-    pub fn create(dir: &Path, passcode: &Passcode, kdf: KdfParams, policy: LockPolicy, device: Device, address: String) -> Res<Self> {
-        let sec = secret(dir)?;
-        let store = Store::create_with(
-            FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?,
-            passcode,
-            &sec,
-            kdf,
-            policy,
-            &context(),
-            Box::new(KernelKeyring::new()),
-        )
-        .map_err(|e| e.to_string())?;
+    /// A new store for a new device, locked by `key`.
+    pub fn create(dir: &Path, key: &DeviceKey, device: Device, address: String) -> Res<Self> {
+        let store = hearth_chat_store::create_store_with_device_key(dir, key.as_bytes()).map_err(|e| e.to_string())?;
         let mut st = State {
             dir: dir.to_path_buf(),
             store,
@@ -225,22 +184,15 @@ impl State {
             cursor: String::new(),
             kp_checked_ms: now_ms(),
             seen: None,
-            unlocked_at: now_ms(),
         };
         st.save()?;
         Ok(st)
     }
 
-    /// The store, opened locked.
-    pub fn open_locked(dir: &Path) -> Res<Self> {
-        let backend = FileBackend::open(&store_path(dir)).map_err(|e| e.to_string())?;
-        if !Store::exists(&backend).map_err(|e| e.to_string())? {
-            return Err("this terminal is no chat device yet: hearth-cli chat setup".into());
-        }
-        let mut store = Store::open(backend).map_err(|e| e.to_string())?;
-        // the cached unlock's session secret lives in the kernel's user keyring, never in a file
-        store.set_session_keys(Box::new(KernelKeyring::new()));
-        Ok(State {
+    /// Open the store with the device key and read the device and the meta out of it.
+    pub fn open(dir: &Path, key: &DeviceKey) -> Result<Self, StoreError> {
+        let store = hearth_chat_store::open_store_with_device_key(dir, key.as_bytes())?;
+        let mut st = State {
             dir: dir.to_path_buf(),
             store,
             device: None,
@@ -248,27 +200,12 @@ impl State {
             cursor: String::new(),
             kp_checked_ms: 0,
             seen: stamp(&store_path(dir)),
-            unlocked_at: 0,
-        })
+        };
+        st.load().map_err(StoreError::Corrupt)?;
+        Ok(st)
     }
 
-    /// Unlock with the passcode (the store's own delays and wipe apply).
-    pub fn unlock(&mut self, passcode: &Passcode) -> Result<(), StoreError> {
-        let sec = secret(&self.dir).map_err(StoreError::DeviceSecret)?;
-        self.store.unlock(passcode, &sec, &context())?;
-        self.unlocked_at = now_ms();
-        Ok(())
-    }
-
-    /// Reopen within the unlock window without the passcode (never after a restart).
-    pub fn resume(&mut self) -> Result<(), StoreError> {
-        let sec = secret(&self.dir).map_err(StoreError::DeviceSecret)?;
-        self.store.resume(&sec, &context())?;
-        self.unlocked_at = now_ms();
-        Ok(())
-    }
-
-    /// After an unlock: the device and the meta out of the store.
+    /// The device and the meta out of the store.
     pub fn load(&mut self) -> Res<()> {
         let e = |e: StoreError| e.to_string();
         let dev = self.store.get(NS, b"device").map_err(e)?.ok_or("the store has no device")?;
@@ -281,29 +218,10 @@ impl State {
         Ok(())
     }
 
-    pub fn is_locked(&self) -> bool {
-        self.store.is_locked() || self.device.is_none()
-    }
-
-    /// Lock in memory: the store's keys zeroed and the MLS state dropped.
-    pub fn lock_memory(&mut self) {
-        self.store.lock();
-        self.device = None;
-    }
-
-    /// `hearth-chat lock` ran since this process unlocked (it writes lock.stamp).
-    pub fn lock_requested(&self) -> bool {
-        std::fs::read_to_string(self.dir.join("lock.stamp"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .map(|t| t > self.unlocked_at)
-            .unwrap_or(false)
-    }
-
     /// Under the profile's lock: read the store again if another process wrote it since.
     pub fn refresh(&mut self) -> Res<()> {
         let now = stamp(&store_path(&self.dir));
-        if now == self.seen || self.store.is_locked() {
+        if now == self.seen {
             return Ok(());
         }
         let backend = FileBackend::open(&store_path(&self.dir)).map_err(|e| e.to_string())?;
@@ -314,10 +232,10 @@ impl State {
     }
 
     pub fn dev(&self) -> Res<&Device> {
-        self.device.as_ref().ok_or_else(|| "the chat store is locked".to_string())
+        self.device.as_ref().ok_or_else(|| "the chat store is not open".to_string())
     }
     pub fn dev_mut(&mut self) -> Res<&mut Device> {
-        self.device.as_mut().ok_or_else(|| "the chat store is locked".to_string())
+        self.device.as_mut().ok_or_else(|| "the chat store is not open".to_string())
     }
     pub fn device_id(&self) -> Res<String> {
         Ok(self.dev()?.device_id().to_string())
@@ -334,11 +252,6 @@ impl State {
         self.store.flush().map_err(e)?;
         self.seen = stamp(&store_path(&self.dir));
         Ok(())
-    }
-
-    /// Flush the header-only changes (a lock-settings change, a hard lock) and note the file's new stamp.
-    pub fn flushed(&mut self) {
-        self.seen = stamp(&store_path(&self.dir));
     }
 
     // ---- the conversations' records ---------------------------------------------------------------------------------
