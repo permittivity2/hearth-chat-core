@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hearth-chat-core",
@@ -736,7 +736,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "hearth-chat-format",
@@ -749,12 +749,11 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hearth-chat-core",
  "hearth-chat-store",
- "libc",
  "serde_json",
  "uniffi",
  "zeroize",
@@ -762,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-format"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ciborium",
  "sha2",
@@ -770,7 +769,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-store"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "argon2",
  "chacha20poly1305",
@@ -784,7 +783,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-testclient"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hearth-chat-core",
@@ -799,7 +798,7 @@ dependencies = [
 
 [[package]]
 name = "hearth-chat-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hearth-chat-core",

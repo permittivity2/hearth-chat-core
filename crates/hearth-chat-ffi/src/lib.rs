@@ -6,15 +6,17 @@
 //! - [`ChatClient`]: one device (MLS state, identity key, trust store). Bodies for the realm's chat abilities go out as
 //!   JSON strings in the realm's wire shapes (post them as they are); answers and `chat-changes` pages come in as the
 //!   JSON the realm sent. What an app shows comes back typed ([`ChatEvent`], [`Conversation`], [`TrustInfo`] ...).
-//! - [`ChatStore`]: the encrypted store in one file in the app's private directory, under a data key wrapped by
-//!   Argon2id(passcode) and the platform's [`DeviceSecret`] (Android Keystore / iOS Keychain + Secure Enclave), with
-//!   the app lock: the unlock window, the restart rule (the platform's [`BootIdProvider`]), delays, the optional wipe.
-//! - free functions: [`core_version`], [`self_test`], the passcode helpers ([`passcode_strength`], [`check_passcode`],
-//!   [`passcode_rules`], [`animal_names`]) and the alpha notice ([`alpha_notice`]).
+//! - [`ChatStore`]: the encrypted store in one file in the app's private directory, locked by a 32-byte **device key**
+//!   the app keeps in its secure hardware (Android Keystore / iOS Keychain; [`generate_device_key`] makes one). Nothing
+//!   is typed: holding the key opens the store (format v3, 0.3.0). The phone app's Entry Code is the app's own gate; the
+//!   core has no lock.
+//! - free functions: [`core_version`], [`self_test`], [`generate_device_key`], the words and passcode helpers for the
+//!   Vault's enrolment ([`generate_passcode_words`], [`passcode_strength`], [`check_passcode`], [`passcode_rules`],
+//!   [`animal_names`]) and the alpha notice ([`alpha_notice`]).
 //!
 //! **Threading**: every object is thread-safe (a mutex inside) and every call is blocking: the apps call from a
 //! background thread (Kotlin `Dispatchers.IO` / `Dispatchers.Default`, Swift a detached task or an actor), never the
-//! main thread (an unlock runs Argon2id: about a quarter of a second on a phone). Calls on one object are serialised.
+//! main thread (opening a store reads and checks the whole file). Calls on one object are serialised.
 //!
 //! **Errors and panics**: every call answers [`ChatError`]; a panic inside the core is caught at the boundary
 //! ([`guard`]) and answered as [`ChatError::Internal`] (an object whose lock was poisoned by it answers the same until
@@ -58,27 +60,35 @@ pub enum ChatError {
     UnknownConversation {
         reason: String,
     },
-    /// The store is locked: unlock first.
+    /// **Deprecated, never produced since 0.3.0** (there is no lock): kept so an app's exhaustive `when`/`switch` still
+    /// compiles. Drop the arm.
     Locked,
-    /// The passcode (or the device secret) did not open the store. `retry_in_ms`: when the next attempt is allowed;
-    /// `wipe_in`: how many more wrong ones erase the chats on this device (0 when the wipe is off).
+    /// **Deprecated, never produced since 0.3.0** (no passcode opens the store): drop the arm.
     WrongPasscode {
         failed: u32,
         retry_in_ms: u64,
         wipe_in: u32,
     },
-    /// Too soon after the last wrong passcode: nothing was tried, nothing counted.
+    /// **Deprecated, never produced since 0.3.0**: drop the arm.
     TooSoon {
         retry_in_ms: u64,
     },
-    /// The chats on this device were erased (too many wrong passcodes, or [`ChatStore::erase`]).
+    /// The chats on this device were erased ([`ChatStore::erase`]): start again from nothing.
     Wiped,
-    /// The device restarted since the cached unlock: the passcode is required.
+    /// **Deprecated, never produced since 0.3.0**: drop the arm.
     RestartNeedsPasscode,
-    /// The unlock window passed: the passcode is required.
+    /// **Deprecated, never produced since 0.3.0**: drop the arm.
     WindowExpired,
-    /// No cached unlock (the window is every open, or the app was locked by hand): the passcode is required.
+    /// **Deprecated, never produced since 0.3.0**: drop the arm.
     NoSession,
+    /// The device key does not open this store (another key, or the keystore lost it): the chats on this device are not
+    /// readable. Nothing was counted and nothing was erased; the app may wipe and set chat up again.
+    WrongDeviceKey,
+    /// The store on this device is of the words-locked alpha (0.1.x / 0.2.0), format `version`: it is not migrated;
+    /// [`wipe_local_chat_store`] it and set chat up again.
+    OldFormat {
+        version: u32,
+    },
     /// A passcode the rules refuse (too short, a PIN with a letter, a repeated animal ...).
     Passcode {
         reason: String,
@@ -90,11 +100,11 @@ pub enum ChatError {
     Storage {
         reason: String,
     },
-    /// The platform's device secret or boot id failed (Keystore / Keychain unavailable).
+    /// The platform's device key is not usable (not 32 bytes, or the Keystore / Keychain could not give it).
     Platform {
         reason: String,
     },
-    /// A step called out of order (`finish_unlock` before `begin_unlock` ...).
+    /// A step called out of order.
     Sequence {
         reason: String,
     },
@@ -126,19 +136,17 @@ impl std::error::Error for ChatError {}
 
 fn store_words(e: &ChatError) -> String {
     let s = match e {
-        ChatError::Locked => StoreError::Locked,
-        ChatError::WrongPasscode { failed, retry_in_ms, wipe_in } => StoreError::WrongPasscode {
-            failed: *failed,
-            retry_in_ms: *retry_in_ms,
-            wipe_in: if *wipe_in == 0 { None } else { Some(*wipe_in) },
-        },
-        ChatError::TooSoon { retry_in_ms } => StoreError::TooSoon { retry_in_ms: *retry_in_ms },
         ChatError::Wiped => StoreError::Wiped,
-        ChatError::RestartNeedsPasscode => StoreError::RestartNeedsPasscode,
-        ChatError::WindowExpired => StoreError::WindowExpired,
-        ChatError::NoSession => StoreError::NoSession,
+        ChatError::WrongDeviceKey => StoreError::WrongDeviceKey,
+        ChatError::OldFormat { version } => StoreError::OldFormat { version: *version as u64 },
         ChatError::StoreExists => StoreError::Exists,
         ChatError::StoreMissing => StoreError::Missing,
+        ChatError::Locked
+        | ChatError::WrongPasscode { .. }
+        | ChatError::TooSoon { .. }
+        | ChatError::RestartNeedsPasscode
+        | ChatError::WindowExpired
+        | ChatError::NoSession => return "this error is no longer used (0.3.0: the chat store has no lock)".into(),
         _ => return String::new(),
     };
     s.to_string()
@@ -158,15 +166,9 @@ impl From<CoreError> for ChatError {
 impl From<StoreError> for ChatError {
     fn from(e: StoreError) -> Self {
         match e {
-            StoreError::Locked => ChatError::Locked,
-            StoreError::WrongPasscode { failed, retry_in_ms, wipe_in } => {
-                ChatError::WrongPasscode { failed, retry_in_ms, wipe_in: wipe_in.unwrap_or(0) }
-            }
-            StoreError::TooSoon { retry_in_ms } => ChatError::TooSoon { retry_in_ms },
             StoreError::Wiped => ChatError::Wiped,
-            StoreError::RestartNeedsPasscode => ChatError::RestartNeedsPasscode,
-            StoreError::WindowExpired => ChatError::WindowExpired,
-            StoreError::NoSession => ChatError::NoSession,
+            StoreError::WrongDeviceKey => ChatError::WrongDeviceKey,
+            StoreError::OldFormat { version } => ChatError::OldFormat { version: version as u32 },
             StoreError::Passcode(reason) => ChatError::Passcode { reason },
             StoreError::Params(reason) => ChatError::Invalid { reason },
             StoreError::Exists => ChatError::StoreExists,
@@ -290,19 +292,6 @@ impl Passcode {
             Passcode::Words { .. } => PasscodeKind::Words,
         }
     }
-    /// [`Passcode::to_store`], and the Rust copy of what the person typed zeroed (0.1.2, fable-1 F11; the Kotlin and
-    /// Swift strings it came from cannot be).
-    pub(crate) fn into_store(mut self) -> Res<hearth_chat_store::Passcode> {
-        let r = self.to_store();
-        use zeroize::Zeroize;
-        match &mut self {
-            Passcode::Pin { digits } => digits.zeroize(),
-            Passcode::Passphrase { text } => text.zeroize(),
-            Passcode::Animals { picks } => picks.zeroize(),
-            Passcode::Words { text } => text.zeroize(),
-        }
-        r
-    }
     /// The store's canonical passcode under the strict rule (the default: no PIN, 4+ words, 10 animals, or a High
     /// passphrase).
     pub(crate) fn to_store(&self) -> Res<hearth_chat_store::Passcode> {
@@ -330,15 +319,15 @@ pub struct PasscodeRules {
     pub generated_words: u32,
     /// Size of the list the words come from (7,772).
     pub wordlist_len: u32,
-    /// Argon2id memory of a NEW store, in KiB (262144 = 256 MiB).
+    /// Argon2id memory of the Vault's root-key stretch, in KiB (262144 = 256 MiB). Not used by the device-key store.
     pub kdf_memory_kib: u32,
     pub min_pin_digits: u32,
     pub min_passphrase_chars: u32,
     pub min_animals: u32,
     pub max_animals: u32,
-    /// Wrong passcodes allowed before the delays start.
+    /// **Deprecated, always 0 since 0.3.0** (the store has no wrong-try counter).
     pub free_attempts: u32,
-    /// The smallest "erase after N wrong passcodes" the store accepts (0 = the wipe is off).
+    /// **Deprecated, always 0 since 0.3.0** (the store has no wipe-after-tries).
     pub min_wipe_after: u32,
 }
 
@@ -355,8 +344,8 @@ pub fn passcode_rules() -> PasscodeRules {
         min_passphrase_chars: r.min_passphrase_chars as u32,
         min_animals: r.min_animals as u32,
         max_animals: r.max_animals as u32,
-        free_attempts: hearth_chat_store::FREE_ATTEMPTS,
-        min_wipe_after: hearth_chat_store::MIN_WIPE_AFTER,
+        free_attempts: 0,
+        min_wipe_after: 0,
     }
 }
 
@@ -464,8 +453,8 @@ pub fn parse_recovery_qr(payload: String) -> Result<Vec<String>, ChatError> {
 }
 
 /// Erase the local chat store at `path` without opening it (any format, any parameters, any state): what the client
-/// calls when the server says chat was reset. Nothing is kept or migrated; afterwards the device sets chat up from
-/// nothing. The client also deletes its device-secret entry. A path that does not exist is fine.
+/// calls when the server says chat was reset (or the store is [`StoreKind::Old`]). Nothing is kept or migrated; afterwards
+/// the device sets chat up from nothing. The client also deletes its device key from the keystore. A path that does not exist is fine.
 #[uniffi::export]
 pub fn wipe_local_chat_store(path: String) -> Result<(), ChatError> {
     guard(|| match std::fs::remove_file(&path) {
@@ -481,11 +470,11 @@ pub fn check_passcode(passcode: Passcode) -> Result<f64, ChatError> {
     guard(|| Ok(passcode.to_store()?.bits()))
 }
 
-/// The wait before the next attempt after `failed` wrong passcodes in a row (none for the first four, then 30 s,
-/// 1 min, 5 min, 15 min, 1 h, 3 h).
+/// **Deprecated, always 0 since 0.3.0**: the store has no wrong-try delays (the phone app's Entry Code has its own
+/// ladder, in the app).
 #[uniffi::export]
-pub fn retry_delay_ms(failed: u32) -> u64 {
-    hearth_chat_store::retry_delay_ms(failed)
+pub fn retry_delay_ms(_failed: u32) -> u64 {
+    0
 }
 
 #[cfg(test)]

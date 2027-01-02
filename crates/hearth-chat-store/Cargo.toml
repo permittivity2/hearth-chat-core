@@ -1,6 +1,6 @@
 [package]
 name = "hearth-chat-store"
-description = "Hearth Chat's encrypted store on the device: every value under a random data key, the data key wrapped by a key from the person's passcode (Argon2id) and a device-bound secret; the app lock (unlock windows, the restart rule, delays, optional wipe)"
+description = "Hearth Chat's encrypted store on the device (format v3): every value under a random data key, the data key wrapped by a 32-byte device key the platform keeps in its secure hardware; nothing to type"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

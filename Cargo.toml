@@ -13,7 +13,7 @@ members = [
 exclude = ["tools/uniffi-bindgen"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/permittivity2/hearth-chat-core"
@@ -29,9 +29,9 @@ openmls_traits = "=0.7.0"
 tls_codec = "0.5"
 ciborium = "0.2"
 sha2 = "0.11"
-hearth-chat-format = { path = "crates/hearth-chat-format", version = "=0.2.0" }
-hearth-chat-core = { path = "crates/hearth-chat-core", version = "=0.2.0" }
-hearth-chat-store = { path = "crates/hearth-chat-store", version = "=0.2.0" }
+hearth-chat-format = { path = "crates/hearth-chat-format", version = "=0.3.0" }
+hearth-chat-core = { path = "crates/hearth-chat-core", version = "=0.3.0" }
+hearth-chat-store = { path = "crates/hearth-chat-store", version = "=0.3.0" }
 
 # the tests build their dependencies optimised (OpenMLS's crypto and Argon2id are slow unoptimised; a 50-person
 # conversation and the store's key derivation run in the tests). Release artefacts are not affected.

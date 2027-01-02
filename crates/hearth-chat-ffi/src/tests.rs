@@ -1,31 +1,9 @@
 //! The FFI surface natively: the same calls the Kotlin and Swift tests make, without the HTTP (a claim answer and
 //! pages made by hand in the relay's shapes).
 
-use std::sync::{Arc, Mutex};
-
 use serde_json::{json, Value};
 
 use super::*;
-
-struct Boot(Mutex<String>);
-impl BootIdProvider for Boot {
-    fn boot_id(&self) -> Result<String, PlatformError> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-}
-struct Hmac(Arc<dyn DeviceSecret>, Mutex<u32>);
-impl DeviceSecret for Hmac {
-    fn mix(&self, challenge: Vec<u8>) -> Result<Vec<u8>, PlatformError> {
-        *self.1.lock().unwrap() += 1;
-        self.0.mix(challenge)
-    }
-}
-struct Broken;
-impl DeviceSecret for Broken {
-    fn mix(&self, _: Vec<u8>) -> Result<Vec<u8>, PlatformError> {
-        Err(PlatformError::Failed { reason: "the keystore is gone".into() })
-    }
-}
 
 fn v(s: &str) -> Value {
     serde_json::from_str(s).unwrap()
@@ -66,7 +44,8 @@ fn free_functions() {
     assert!(check_passcode(Passcode::Words { text: "abacus zoning hurry".into() }).is_err());
     assert!(check_passcode(pin("abc")).is_err());
     assert!(passcode_strength(pin("abc")) < passcode_strength(pin("402917")));
-    assert_eq!(retry_delay_ms(5), 30_000);
+    assert_eq!(retry_delay_ms(5), 0, "deprecated and inert since 0.3.0");
+    assert_eq!((r.free_attempts, r.min_wipe_after), (0, 0));
     assert_eq!(format!("{:?}", pin("402917")), "Passcode(Words)", "Debug never shows a passcode");
     // the words: one generator for every client, the shape check, the sheet, the wipe
     let w = generate_passcode_words().unwrap();
@@ -138,47 +117,43 @@ fn two_clients_and_the_store() {
     assert!(matches!(bob.ingest("not json".into()), Err(ChatError::Invalid { .. })));
     assert!(matches!(bob.send_text("AAAA".into(), "x".into(), None), Err(ChatError::UnknownConversation { .. })));
 
-    // the store in a file: the restart rule, wrong passcodes, the canary only in ciphertext
+    // the store in a file, locked by a device key: nothing typed, the canary only in ciphertext
     let path = tmp("store");
-    let secret = Arc::new(Hmac(software_device_secret(vec![9; 32]).unwrap(), Mutex::new(0)));
-    let boot = Arc::new(Boot(Mutex::new("boot-1".into())));
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
+    let key = generate_device_key().unwrap();
+    assert_eq!(key.len(), 32);
+    assert_ne!(key, generate_device_key().unwrap());
+    let s = ChatStore::open(path.to_string_lossy().into()).unwrap();
     assert!(!s.exists().unwrap());
-    assert!(!s.status().unwrap().exists);
-    s.create(pin("402917"), UnlockWindow::Daily, 0).unwrap();
-    assert!(*secret.1.lock().unwrap() >= 2, "the device secret was asked (the wrap and the cached unlock)");
+    assert_eq!(s.format().unwrap(), StoreKind::Absent);
+    assert_eq!(s.open_with_device_key(key.clone()), Err(ChatError::StoreMissing));
+    assert!(matches!(s.create_with_device_key(vec![1; 31]), Err(ChatError::Platform { .. })), "a key is 32 bytes");
+    s.create_with_device_key(key.clone()).unwrap();
+    assert!(s.is_open().unwrap());
+    assert_eq!(s.create_with_device_key(key.clone()), Err(ChatError::StoreExists));
     s.save_client(bob.clone()).unwrap();
     s.index("m1".into(), format!("hello {canary}")).unwrap();
     s.put("msg".into(), "k1".into(), format!("hello {canary}").into_bytes()).unwrap();
     s.flush().unwrap();
     let raw = std::fs::read(&path).unwrap();
     assert!(!raw.windows(canary.len()).any(|w| w == canary.as_bytes()), "the canary is not in the store file");
+    assert!(!raw.windows(32).any(|w| w == &key[..]), "the device key is not in the store file");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
     }
-
-    // the app goes to the background and comes back: resume without the passcode (same boot, inside the window)
-    s.lock().unwrap();
-    assert!(s.status().unwrap().resumable);
-    s.resume().unwrap();
     assert_eq!(s.search("hello".into()).unwrap(), vec!["m1".to_string()]);
 
-    // the process ends; the device restarts: a new boot id. The cached unlock is refused and deleted
+    // the process ends and the app starts again: the same key opens it at once; another key does not, and counts nothing
     drop(s);
-    *boot.0.lock().unwrap() = "boot-2".into();
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
-    assert!(s.is_locked().unwrap());
-    assert!(!s.status().unwrap().resumable);
-    assert_eq!(s.resume(), Err(ChatError::RestartNeedsPasscode));
-    match s.unlock(pin("111111")) {
-        Err(ChatError::WrongPasscode { failed: 1, .. }) => {}
-        other => panic!("{other:?}"),
+    let s = ChatStore::open(path.to_string_lossy().into()).unwrap();
+    assert_eq!(s.format().unwrap(), StoreKind::Current);
+    assert!(!s.is_open().unwrap());
+    assert_eq!(s.get("msg".into(), "k1".into()), Err(ChatError::StoreMissing), "nothing is readable before the key");
+    for _ in 0..10 {
+        assert_eq!(s.open_with_device_key(generate_device_key().unwrap()), Err(ChatError::WrongDeviceKey));
     }
-    assert!(matches!(s.unlock(pin("123")), Err(ChatError::Passcode { .. })), "a passcode the rules refuse");
-    s.unlock(pin("402917")).unwrap();
-    assert_eq!(s.status().unwrap().failed, 0);
+    s.open_with_device_key(key.clone()).unwrap();
     let bob2 = s.load_client().unwrap().unwrap();
     assert_eq!(bob2.device_id().unwrap(), bob.device_id().unwrap());
     assert_eq!(&s.get("msg".into(), "k1".into()).unwrap().unwrap(), format!("hello {canary}").as_bytes());
@@ -190,46 +165,48 @@ fn two_clients_and_the_store() {
     assert!(bob2.trust_info("ann@example.com".into()).unwrap().verified);
     assert!(!bob2.trust_info("zed@example.com".into()).unwrap().known);
 
-    // the passcode changed in three steps around two device-secret answers; the data stays
-    let sec = software_device_secret(vec![9; 32]).unwrap();
-    let ch1 = s.begin_change_passcode(pin("402917"), Passcode::Passphrase { text: "correct horse battery staple".into() }).unwrap();
-    let ch2 = s.continue_change_passcode(sec.mix(ch1).unwrap()).unwrap();
-    s.finish_change_passcode(sec.mix(ch2).unwrap()).unwrap();
-    s.lock_hard().unwrap();
-    assert_eq!(s.resume(), Err(ChatError::NoSession), "lock_hard forgets the cached unlock");
-    assert!(matches!(s.unlock(pin("402917")), Err(ChatError::WrongPasscode { .. })));
-    // the two-step unlock (a key behind a biometric prompt)
-    let ch = s.begin_unlock(Passcode::Passphrase { text: "correct horse battery staple".into() }).unwrap();
-    s.finish_unlock(sec.mix(ch).unwrap()).unwrap();
-    let ch = s.session_challenge().unwrap();
-    s.cache_unlock(sec.mix(ch).unwrap()).unwrap();
+    // close and open again, then erase: it answers as a new install
+    s.close().unwrap();
+    assert!(!s.is_open().unwrap());
+    s.open_with_device_key(key.clone()).unwrap();
     assert_eq!(s.load_client().unwrap().unwrap().device_id().unwrap(), bob.device_id().unwrap());
-    // a one-step change back, and the policy
-    s.change_passcode(Passcode::Passphrase { text: "correct horse battery staple".into() }, pin("402917")).unwrap();
-    s.set_policy(UnlockWindow::EveryOpen, 5).unwrap();
-    assert_eq!(s.status().unwrap().wipe_after, 5);
-    assert!(matches!(s.set_policy(UnlockWindow::Weekly, 3), Err(ChatError::Invalid { .. })), "a wipe after fewer than 5");
-
-    // the wipe after 5 wrong passcodes erases the store; it answers as a new install afterwards
-    s.lock().unwrap();
-    for i in 1..=4 {
-        assert!(matches!(s.unlock(pin("999999")), Err(ChatError::WrongPasscode { failed, .. }) if failed == i));
-    }
-    // the fifth wrong one is past the free attempts: the store is erased at once
-    assert_eq!(s.unlock(pin("999999")), Err(ChatError::Wiped));
-    assert!(!s.exists().unwrap());
-    s.create(pin("402917"), UnlockWindow::EveryOpen, 0).unwrap();
-    assert!(s.load_client().unwrap().is_none(), "nothing came back");
     s.erase().unwrap();
     assert!(!path.exists());
-
-    // the platform failing is said plainly
-    let p2 = tmp("broken");
-    let s2 = ChatStore::open(p2.to_string_lossy().into(), Arc::new(Broken), boot.clone()).unwrap();
-    assert!(matches!(s2.create(pin("402917"), UnlockWindow::EveryOpen, 0), Err(ChatError::Platform { .. })));
-    assert!(!s2.exists().unwrap(), "nothing half-made");
+    assert!(!s.exists().unwrap());
+    s.create_with_device_key(generate_device_key().unwrap()).unwrap();
+    assert!(s.load_client().unwrap().is_none(), "nothing came back");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
-    let _ = std::fs::remove_dir_all(p2.parent().unwrap());
+}
+
+/// An alpha store (format v2, words-locked) is recognised, refused with a plain error, and only wiped.
+#[test]
+fn an_old_store_is_reported_and_wiped_not_migrated() {
+    let path = tmp("old");
+    // a store whose header says version 2: what 0.2.0 wrote (the records of a real 0.1.1 store are in the store crate's
+    // tests; here the header's version is what counts)
+    {
+        use hearth_chat_store::Backend;
+        let mut b = hearth_chat_store::FileBackend::open(&path).unwrap();
+        let mut h = vec![];
+        ciborium_header(&mut h);
+        b.put("header", &h).unwrap();
+        b.flush().unwrap();
+    }
+    let s = ChatStore::open(path.to_string_lossy().into()).unwrap();
+    assert_eq!(s.format().unwrap(), StoreKind::Old);
+    assert!(s.is_old_format().unwrap());
+    assert_eq!(s.open_with_device_key(vec![5; 32]), Err(ChatError::OldFormat { version: 2 }));
+    assert!(s.open_with_device_key(vec![5; 32]).unwrap_err().to_string().contains("wipe it and set chat up again"));
+    assert_eq!(s.create_with_device_key(vec![5; 32]), Err(ChatError::StoreExists), "never on top of an old one");
+    wipe_local_chat_store(path.to_string_lossy().into()).unwrap();
+    assert!(!s.is_old_format().unwrap());
+    s.create_with_device_key(vec![5; 32]).unwrap();
+    let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A CBOR map {"v": 2} (a v2 header's first field is all the version check reads).
+fn ciborium_header(out: &mut Vec<u8>) {
+    out.extend_from_slice(&[0xa1, 0x61, b'v', 0x02]);
 }
 
 #[test]
@@ -295,89 +272,9 @@ fn an_account_set_up_again() {
     }
 }
 
-struct Keys(Mutex<std::collections::BTreeMap<String, Vec<u8>>>);
-impl SessionKeys for Keys {
-    fn put(&self, name: String, secret: Vec<u8>, _ttl_ms: u64) -> Result<(), PlatformError> {
-        self.0.lock().unwrap().insert(name, secret);
-        Ok(())
-    }
-    fn get(&self, name: String) -> Result<Option<Vec<u8>>, PlatformError> {
-        Ok(self.0.lock().unwrap().get(&name).cloned())
-    }
-    fn remove(&self, name: String) -> Result<(), PlatformError> {
-        self.0.lock().unwrap().remove(&name);
-        Ok(())
-    }
-}
-struct Floor(Mutex<u64>);
-impl RollbackFloor for Floor {
-    fn floor(&self) -> Result<u64, PlatformError> {
-        Ok(*self.0.lock().unwrap())
-    }
-    fn set_floor(&self, g: u64) -> Result<(), PlatformError> {
-        let mut f = self.0.lock().unwrap();
-        *f = (*f).max(g);
-        Ok(())
-    }
-}
-
-/// 0.1.2 (fable-1 F1/F2/F10 through the FFI): the cached unlock needs the platform's session keys, not only the file
-/// and the device secret; the rollback floor refuses an older copy of the file; the counter key for a device secret
-/// behind a prompt; remove_stale needs a fresh list.
+/// remove_stale needs a fresh list (0.1.2, fable-1 F10).
 #[test]
-fn the_0_1_2_store_surfaces() {
-    let path = tmp("hardening");
-    let secret = software_device_secret(vec![4; 32]).unwrap();
-    let boot = Arc::new(Boot(Mutex::new("boot-1".into())));
-    let keys = Arc::new(Keys(Mutex::new(Default::default())));
-    let floor = Arc::new(Floor(Mutex::new(0)));
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
-    s.set_session_keys(keys.clone()).unwrap();
-    s.set_rollback_floor(floor.clone()).unwrap();
-    s.create(pin("402917"), UnlockWindow::Daily, 0).unwrap();
-    s.put("m".into(), "k".into(), b"one".to_vec()).unwrap();
-    s.flush().unwrap();
-    let old = std::fs::read(&path).unwrap();
-    s.put("m".into(), "k".into(), b"two".to_vec()).unwrap();
-    s.flush().unwrap();
-    let st = s.status().unwrap();
-    assert!(st.counters_verified && st.generation >= 2, "{st:?}");
-    assert_eq!(*floor.0.lock().unwrap(), st.generation, "the floor follows the flushes");
-    drop(s);
-
-    // the app's process ends: with the platform's session keys the window survives it ...
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
-    s.set_session_keys(keys.clone()).unwrap();
-    assert!(s.status().unwrap().resumable);
-    s.resume().unwrap();
-    drop(s);
-    // ... and without them (a copy of the file and the device secret elsewhere) it does not
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
-    assert!(!s.status().unwrap().resumable);
-    assert_eq!(s.resume(), Err(ChatError::NoSession));
-    drop(s);
-
-    // the older file put back: refused against the floor
-    let now = std::fs::read(&path).unwrap();
-    std::fs::write(&path, &old).unwrap();
-    let s = ChatStore::open(path.to_string_lossy().into(), secret.clone(), boot.clone()).unwrap();
-    s.set_rollback_floor(floor.clone()).unwrap();
-    match s.unlock(pin("402917")) {
-        Err(ChatError::Storage { reason }) => assert!(reason.contains("older"), "{reason}"),
-        other => panic!("{other:?}"),
-    }
-    drop(s);
-    std::fs::write(&path, &now).unwrap();
-
-    // a device secret behind a prompt: the counter key handed over once, then the two-step unlock
-    let s = ChatStore::open(path.to_string_lossy().into(), Arc::new(Broken), boot.clone()).unwrap();
-    assert!(s.begin_unlock(pin("402917")).is_err(), "no counter key, no device secret: refused before anything is counted");
-    s.set_counter_key(secret.mix(s.counter_challenge()).unwrap()).unwrap();
-    let ch = s.begin_unlock(pin("402917")).unwrap();
-    s.finish_unlock(secret.mix(ch).unwrap()).unwrap();
-    assert_eq!(&s.get("m".into(), "k".into()).unwrap().unwrap(), b"two");
-    drop(s);
-
+fn remove_stale_needs_a_fresh_list() {
     // remove_stale on a list copy older than two minutes: refused, naming the account to fetch again
     let ann = ChatClient::new("ann@example.com".into(), "ann-device-000000000000".into()).unwrap();
     ann.create_identity("phone".into(), "a".into()).unwrap();
@@ -388,5 +285,4 @@ fn the_0_1_2_store_surfaces() {
         fresh.stale_own_devices(r#"["ann-device-000000000000"]"#.into()).is_err(),
         "no own list, no identity key: an error, never every device"
     );
-    let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
