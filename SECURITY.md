@@ -29,14 +29,14 @@ Only the **newest release** receives fixes. There are no backports while the pro
 
 In scope: the crates of this repository (`hearth-chat-format`, `hearth-chat-core`, `hearth-chat-store`,
 `hearth-chat-ffi`, `hearth-chat-wasm`, `hearth-chat-cli`, `hearth-chat-testclient`), the generated Kotlin and Swift
-bindings, the release artefacts and their build (reproducibility, the checksums), and the format in `docs/format-v1.md`.
+bindings, the release artefacts and their build (reproducibility, the checksums), and the formats in `docs/format-v1.md` and `docs/format-v3.md`.
 
 The promise to measure a report against (README, "The security promise, and its limits"): the realm's server never
 sees a message's text, a conversation's name, reactions, replies, receipts, file names or any private key; a lying
 server can delay or drop messages but cannot add a member unnoticed; a copy of a device's store without its
-device-bound secret is useless. Anything that breaks one of these is in scope. The limits stated there (offline
-passcode guessing by someone who holds both the store and the device secret, the failed-attempt counters being
-advisory, metadata the server sees by design, memory of a running unlocked process) are known and documented; a way
+device key is useless. Anything that breaks one of these is in scope. The limits stated there (a reader
+who holds both the store and the device key, for instance a key file beside the store on a machine without a keyring;
+metadata the server sees by design; memory of a running process) are known and documented; a way
 to make them worse than documented is in scope.
 
 Out of scope here: the Hearth server itself (hearthd, its `chat` relay, sign-in, the web pages) -- report those to the
